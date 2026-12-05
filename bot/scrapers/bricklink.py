@@ -9,7 +9,6 @@ from bot.models import Offer
 from bot.scrapers.base import BaseScraper, detect_currency, parse_price_number
 from bot.services.currency import currency_converter
 from bot.services.filter import (
-    classify_condition,
     contains_set_number,
     is_authentic_and_complete_set,
 )

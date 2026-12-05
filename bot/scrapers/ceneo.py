@@ -119,7 +119,7 @@ class CeneoScraper(BaseScraper):
                 ):
                     continue
 
-                cond = classify_condition(title)
+                cond = classify_condition(raw_condition="new")
                 if not cond:
                     continue
 

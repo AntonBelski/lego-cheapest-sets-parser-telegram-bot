@@ -105,7 +105,7 @@ class AllegroLokalnieScraper(BaseScraper):
                 ):
                     continue
 
-                cond = classify_condition(title=title, description=text)
+                cond = classify_condition(raw_condition="nowe")
                 if not cond:
                     continue
 
@@ -485,7 +485,7 @@ class AllegroScraper(BaseScraper):
             ):
                 continue
 
-            cond = classify_condition(title=title, description=text)
+            cond = classify_condition(raw_condition="nowe")
             if not cond:
                 continue
 
@@ -548,7 +548,7 @@ class AllegroScraper(BaseScraper):
         for sort_param in sorts:
             api_url = (
                 f"https://api.allegro.pl/offers/listing"
-                f"?phrase=LEGO%20{set_number}&sort={sort_param}&limit=60"
+                f"?phrase=LEGO%20{set_number}&parameter.11323=11323_1&sort={sort_param}&limit=60"
             )
             self._record_url(api_url)
             try:
@@ -598,7 +598,7 @@ class AllegroScraper(BaseScraper):
                 ):
                     continue
 
-                cond = classify_condition(title=title)
+                cond = classify_condition(raw_condition="nowe")
                 if not cond:
                     continue
 

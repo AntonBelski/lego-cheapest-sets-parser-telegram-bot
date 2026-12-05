@@ -127,16 +127,16 @@ def test_authenticity_and_condition_filtering() -> None:
     assert len(me_offers) == 1
     assert me_offers[0].item_price_pln == 1736.40
 
-    assert classify_condition("LEGO 10316 Nowy fabrycznie zamknięty MISB") == "New (Sealed)"
-    assert (
-        classify_condition("LEGO 10316 Otwarte pudełko, wszystkie woreczki fabrycznie zamknięte!")
-        == "New (Open Box, Sealed Bags)"
-    )
-    assert (
-        classify_condition("LEGO 10316 Open box, all bags sealed")
-        == "New (Open Box, Sealed Bags)"
-    )
-    assert classify_condition("LEGO 10316 Używany, raz złożony, kompletny") is None
+    assert classify_condition(raw_condition="new") == "New (Sealed)"
+    assert classify_condition(raw_condition="nowe") == "New (Sealed)"
+    assert classify_condition(raw_condition="nowy z metką") == "New (Sealed)"
+    assert classify_condition(raw_condition="nowy bez metki") == "New (Open Box, Sealed Bags)"
+    assert classify_condition(raw_condition="new_without_tags") == "New (Open Box, Sealed Bags)"
+    assert classify_condition(raw_condition="1500") == "New (Open Box, Sealed Bags)"
+    assert classify_condition(raw_condition="used") is None
+    assert classify_condition(raw_condition="używany") is None
+    assert classify_condition(raw_condition="bardzo dobry") is None
+    assert classify_condition(raw_condition="3000") is None
 
 
 def test_brickmerge_poland_delivery_filter() -> None:
@@ -1540,40 +1540,59 @@ async def test_vinted_retries_direct_429_before_edge_fallback(monkeypatch) -> No
     assert len(calls) == 3  # 1st attempt (429) + retry (200) + 2nd sort URL (200)
 
 
-def test_classify_condition_ignores_negated_used_keywords() -> None:
+def test_classify_condition_relies_only_on_website_status() -> None:
+    from bot.scrapers.vinted import VintedScraper
     from bot.services.filter import classify_condition
 
-    # Exact OLX listing ID1dAaQk description that previously false-positived on "nieużywany"
-    assert (
-        classify_condition(
-            title="LEGO 21348, Ideas, Dungeons & Dragons nowy",
-            description="Stan Nowy: Fabrycznie nowy, nieużywany, nieotwierany i nieuszkodzony przedmiot w oryginalnym opakowaniu.",
-            raw_condition="new",
-        )
-        == "New (Sealed)"
+    # Free-text item title/description words (even "używany", "nieużywany", "raz złożony",
+    # "used", "otwarte pudełko") are ignored — only the website's structured status counts.
+    for free_text in (
+        "Stan Nowy: Fabrycznie nowy, nieużywany, nieotwierany i nieuszkodzony przedmiot.",
+        "Używany tylko jako dekoracja? Nie, nowy!",
+        "Zestaw używany lub raz złożony w opisie sprzedawcy",
+        "Otwarte pudełko, woreczki zamknięte",
+        "Used word in description",
+    ):
+        assert classify_condition("LEGO 21348", free_text, "new") == "New (Sealed)", free_text
+        assert classify_condition("LEGO 21348", free_text, "nowe") == "New (Sealed)", free_text
+        assert classify_condition("LEGO 21348", free_text, "nowy z metką") == "New (Sealed)", free_text
+
+    # Open-box / new-without-tags website statuses
+    for open_status in ("nowy bez metki", "new_without_tags", "1500", "new other", "open box"):
+        assert (
+            classify_condition("LEGO 21348 nowy", "anything", open_status)
+            == "New (Open Box, Sealed Bags)"
+        ), open_status
+
+    # Website used statuses are always rejected even if title/description claims "nowy"
+    for used_status in ("used", "używany", "używane", "bardzo dobry", "dobry", "zadowalający", "3000"):
+        assert classify_condition("LEGO 21348 NOWY", "nowy fabrycznie", used_status) is None, used_status
+
+    # Vinted extracts structured `Stan: ...` from catalog item metadata
+    v = VintedScraper()
+    o_sealed = v._build_offer_from_catalog_meta(
+        "/items/111-lego-21348",
+        "111",
+        "LEGO 21348 używany opis w tytule, Marka: LEGO, Stan: Nowy z metką, 1200.00 zł, 1262.90 zł",
+        "21348",
+        1549.99,
     )
+    assert o_sealed is not None and o_sealed.condition == "New (Sealed)"
 
-    # Other negated / compound words must still be classified as new
-    for safe_desc in (
-        "Zestaw nie używany, fabrycznie zaplombowany",
-        "Klocki nieużywane, pudełko idealne",
-        "Komplet niezłożony, oryginalne plomby",
-        "Nigdy nie był złożony ani otwierany",
-        "Nie był złożony",
-        "Brand new unused LEGO 21348",
-        "Never used, factory sealed",
-        "Neu und ungebraucht OVP",
-        "Focused on details collector item",
-    ):
-        assert classify_condition("LEGO 21348 nowy", safe_desc, "new") == "New (Sealed)", safe_desc
+    o_open = v._build_offer_from_catalog_meta(
+        "/items/222-lego-21348",
+        "222",
+        "LEGO 21348, Marka: LEGO, Stan: Nowy bez metki, 1200.00 zł, 1262.90 zł",
+        "21348",
+        1549.99,
+    )
+    assert o_open is not None and o_open.condition == "New (Open Box, Sealed Bags)"
 
-    # Truly used sets must still be rejected
-    for used_title, used_desc, raw in (
-        ("LEGO 21348 używany kompletny", "", ""),
-        ("LEGO 21348", "Zestaw raz złożony, komplet pudełko", ""),
-        ("LEGO 21348 zestaw używany", "", ""),
-        ("LEGO 21348 used complete", "", ""),
-        ("LEGO 21348", "Złożony raz i rozłożony do woreczków strunowych", ""),
-        ("LEGO 21348", "Stan idealny", "used"),
-    ):
-        assert classify_condition(used_title, used_desc, raw) is None, (used_title, used_desc, raw)
+    o_used = v._build_offer_from_catalog_meta(
+        "/items/333-lego-21348",
+        "333",
+        "LEGO 21348 NOWY, Marka: LEGO, Stan: Bardzo dobry, 1200.00 zł, 1262.90 zł",
+        "21348",
+        1549.99,
+    )
+    assert o_used is None

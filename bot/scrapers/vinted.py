@@ -149,7 +149,9 @@ class VintedScraper(BaseScraper):
         ):
             return None
 
-        cond = classify_condition(title=title_part, raw_condition=meta_title)
+        stan_m = re.search(r"Stan:\s*([^,]+)", meta_title, flags=re.I)
+        raw_status = stan_m.group(1).strip() if stan_m else ""
+        cond = classify_condition(raw_condition=raw_status)
         if not cond:
             return None
 

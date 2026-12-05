@@ -39,12 +39,14 @@ class OlxScraper(BaseScraper):
         offsets = (0, 40, 80) if full_scan else (0, 40)
         urls_to_fetch: list[str] = [
             f"https://www.olx.pl/api/v1/offers/"
-            f"?offset={offset}&limit=40&query=lego%20{set_number}&sort_by=filter_float_price%3Aasc"
+            f"?offset={offset}&limit=40&query=lego%20{set_number}"
+            f"&filter_enum_state%5B0%5D=new&sort_by=filter_float_price%3Aasc"
             for offset in offsets
         ]
         urls_to_fetch.append(
             f"https://www.olx.pl/api/v1/offers/"
-            f"?offset=0&limit=40&query=lego%20{set_number}&sort_by=created_at%3Adesc"
+            f"?offset=0&limit=40&query=lego%20{set_number}"
+            f"&filter_enum_state%5B0%5D=new&sort_by=created_at%3Adesc"
         )
 
         offers: list[Offer] = []
@@ -105,11 +107,7 @@ class OlxScraper(BaseScraper):
                 ):
                     continue
 
-                cond = classify_condition(
-                    title=title,
-                    description=description,
-                    raw_condition=raw_state,
-                )
+                cond = classify_condition(raw_condition=raw_state)
                 if not cond:
                     continue
 

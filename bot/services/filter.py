@@ -155,45 +155,46 @@ PARTIAL_OR_ACCESSORY_KEYWORDS: tuple[str, ...] = (
     "lego wear",
 )
 
-# Terms indicating Open Box with Sealed Bags (explicitly allowed by user!)
-OPEN_BOX_SEALED_BAGS_PATTERNS: tuple[str, ...] = (
-    "woreczki zamknięte",
-    "woreczki fabrycznie zamknięte",
-    "worki zamknięte",
-    "worki fabrycznie zamknięte",
-    "torebki zamknięte",
-    "woreczki nierozpakowane",
-    "woreczki zaplombowane",
-    "sealed bags",
-    "bags sealed",
-    "all bags sealed",
-    "factory sealed bags",
-    "unopened bags",
-    "otwarte pudełko, woreczki",
-    "pudełko otwarte, woreczki",
-    "open box, sealed",
-    "open box sealed",
+# Structured website condition statuses (ignoring free-text item descriptions)
+WEBSITE_USED_STATUSES: frozenset[str] = frozenset(
+    {
+        "used",
+        "używany",
+        "używane",
+        "używana",
+        "pre-owned",
+        "second hand",
+        "gebraucht",
+        "zadowalający",
+        "dobry",
+        "bardzo dobry",
+        "good",
+        "very good",
+        "very_good",
+        "satisfactory",
+        "acceptable",
+        "for parts or not working",
+        "uszkodzony",
+        "u",
+        "3000",
+        "4000",
+        "5000",
+        "6000",
+        "7000",
+    }
 )
 
-# Terms indicating Used / Pre-built condition (rejected unless open-box with sealed bags)
-USED_KEYWORDS: tuple[str, ...] = (
-    "używany",
-    "używane",
-    "używana",
-    "złożony",
-    "raz złożony",
-    "poskładany",
-    "zbudowany",
-    "rozłożony",
-    "used",
-    "pre-owned",
-    "second hand",
-    "built once",
-    "already built",
-    "neuwertig",
-    "gebraucht",
-    "stan dobry",
-    "stan bardzo dobry",
+WEBSITE_OPEN_BOX_STATUSES: frozenset[str] = frozenset(
+    {
+        "1500",
+        "new other",
+        "new (other)",
+        "nowy (inny)",
+        "new_without_tags",
+        "nowy bez metki",
+        "open box",
+        "open_box",
+    }
 )
 
 
@@ -244,91 +245,23 @@ def is_authentic_and_complete_set(
     return True
 
 
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?<![a-ząćęłńóśźżäöüß])"
-    r"(?:nie|nigdy|not|never|nicht)"
-    r"(?:\s+(?:był|była|było|były|jest|są|been|was|were|ist|war))?"
-    r"(?:\s+(?:nigdy|wcześniej|ani\s+razu|raz))?"
-    r"\s+$"
-)
-
-
-def _contains_unnegated_used_keyword(text: str, kw: str) -> bool:
-    """
-    Match `kw` on Polish/German/English word boundaries so compounds like
-    'nieużywany' / 'unused' / 'niezłożony' / 'ungebraucht' / 'focused' never
-    false-positive, and ignore matches immediately preceded by negation phrases
-    like 'nie używany', 'nie był złożony', or 'never used'.
-    """
-    pattern = rf"(?<![a-ząćęłńóśźżäöüß]){re.escape(kw)}(?![a-ząćęłńóśźżäöüß])"
-    for match in re.finditer(pattern, text):
-        prefix = text[max(0, match.start() - 32) : match.start()]
-        if not _NEGATION_PREFIX_RE.search(prefix):
-            return True
-    return False
-
-
 def classify_condition(
-    title: str,
+    title: str = "",
     description: str = "",
     raw_condition: str = "",
 ) -> Optional[str]:
     """
-    Classify the item condition according to the user's rules:
-    - Returns "New (Sealed)" for brand new factory-sealed sets.
-    - Returns "New (Open Box, Sealed Bags)" if the box was opened/damaged but bags are sealed.
-    - Returns None if the set is used/built.
+    Classify item condition strictly from the website's structured status (`raw_condition`),
+    never from free-text item descriptions or titles:
+    - Returns None when the website status indicates a used/damaged item.
+    - Returns "New (Open Box, Sealed Bags)" for open-box / new-without-tags website statuses.
+    - Returns "New (Sealed)" for new statuses (or empty when the query URL already filtered new-only).
     """
-    combined = f"{title} {description} {raw_condition}".lower()
-
-    # Check if it's explicitly Open Box with Sealed Bags first
-    for pat in OPEN_BOX_SEALED_BAGS_PATTERNS:
-        if pat in combined:
-            return "New (Open Box, Sealed Bags)"
-
-    # Also detect combinations like ("otwarte pudełko" or "open box") AND ("woreczki" or "bags" + "zamknięte"/"nowe"/"sealed")
-    has_open_box = any(
-        p in combined
-        for p in ("otwarte pudełko", "pudełko otwarte", "open box", "opened box", "uszkodzone pudełko")
-    )
-    has_sealed_bags = any(
-        p in combined
-        for p in (
-            "zamknięte",
-            "fabrycznie",
-            "nierozpakowane",
-            "sealed",
-            "unopened",
-            "nowe woreczki",
-        )
-    )
-    if has_open_box and has_sealed_bags:
-        return "New (Open Box, Sealed Bags)"
-
-    # Reject if used keywords appear (and not overridden by sealed bags above)
-    for kw in USED_KEYWORDS:
-        if _contains_unnegated_used_keyword(combined, kw):
-            return None
-
-    # Check raw marketplace condition tags
     raw_lower = (raw_condition or "").strip().lower()
-    if raw_lower in (
-        "used",
-        "używany",
-        "używane",
-        "zadowalający",
-        "dobry",
-        "bardzo dobry",
-        "good",
-        "very_good",
-        "satisfactory",
-        "3000",  # eBay Used condition ID
-    ):
+    if raw_lower in WEBSITE_USED_STATUSES:
         return None
-
-    if raw_lower in ("1500", "new other", "new_without_tags", "nowy bez metki"):
+    if raw_lower in WEBSITE_OPEN_BOX_STATUSES:
         return "New (Open Box, Sealed Bags)"
-
     return "New (Sealed)"
 
 

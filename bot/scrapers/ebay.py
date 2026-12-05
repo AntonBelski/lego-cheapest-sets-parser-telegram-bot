@@ -178,7 +178,7 @@ class EbayScraper(BaseScraper):
             ):
                 continue
 
-            cond = classify_condition(title=title, description=price_text)
+            cond = classify_condition(raw_condition="new")
             if not cond:
                 continue
 
@@ -263,7 +263,7 @@ class EbayScraper(BaseScraper):
             ):
                 continue
 
-            cond = classify_condition(title=title, raw_condition=cond_raw)
+            cond = classify_condition(raw_condition=cond_raw)
             if not cond:
                 continue
 
