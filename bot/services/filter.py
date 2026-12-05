@@ -244,6 +244,30 @@ def is_authentic_and_complete_set(
     return True
 
 
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?<![a-ząćęłńóśźżäöüß])"
+    r"(?:nie|nigdy|not|never|nicht)"
+    r"(?:\s+(?:był|była|było|były|jest|są|been|was|were|ist|war))?"
+    r"(?:\s+(?:nigdy|wcześniej|ani\s+razu|raz))?"
+    r"\s+$"
+)
+
+
+def _contains_unnegated_used_keyword(text: str, kw: str) -> bool:
+    """
+    Match `kw` on Polish/German/English word boundaries so compounds like
+    'nieużywany' / 'unused' / 'niezłożony' / 'ungebraucht' / 'focused' never
+    false-positive, and ignore matches immediately preceded by negation phrases
+    like 'nie używany', 'nie był złożony', or 'never used'.
+    """
+    pattern = rf"(?<![a-ząćęłńóśźżäöüß]){re.escape(kw)}(?![a-ząćęłńóśźżäöüß])"
+    for match in re.finditer(pattern, text):
+        prefix = text[max(0, match.start() - 32) : match.start()]
+        if not _NEGATION_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
 def classify_condition(
     title: str,
     description: str = "",
@@ -283,7 +307,7 @@ def classify_condition(
 
     # Reject if used keywords appear (and not overridden by sealed bags above)
     for kw in USED_KEYWORDS:
-        if kw in combined:
+        if _contains_unnegated_used_keyword(combined, kw):
             return None
 
     # Check raw marketplace condition tags

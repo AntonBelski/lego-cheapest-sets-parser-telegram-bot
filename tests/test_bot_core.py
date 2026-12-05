@@ -1538,3 +1538,42 @@ async def test_vinted_retries_direct_429_before_edge_fallback(monkeypatch) -> No
     assert len(rep.offers) == 1
     assert rep.offers[0].external_id == "987654321"
     assert len(calls) == 3  # 1st attempt (429) + retry (200) + 2nd sort URL (200)
+
+
+def test_classify_condition_ignores_negated_used_keywords() -> None:
+    from bot.services.filter import classify_condition
+
+    # Exact OLX listing ID1dAaQk description that previously false-positived on "nieużywany"
+    assert (
+        classify_condition(
+            title="LEGO 21348, Ideas, Dungeons & Dragons nowy",
+            description="Stan Nowy: Fabrycznie nowy, nieużywany, nieotwierany i nieuszkodzony przedmiot w oryginalnym opakowaniu.",
+            raw_condition="new",
+        )
+        == "New (Sealed)"
+    )
+
+    # Other negated / compound words must still be classified as new
+    for safe_desc in (
+        "Zestaw nie używany, fabrycznie zaplombowany",
+        "Klocki nieużywane, pudełko idealne",
+        "Komplet niezłożony, oryginalne plomby",
+        "Nigdy nie był złożony ani otwierany",
+        "Nie był złożony",
+        "Brand new unused LEGO 21348",
+        "Never used, factory sealed",
+        "Neu und ungebraucht OVP",
+        "Focused on details collector item",
+    ):
+        assert classify_condition("LEGO 21348 nowy", safe_desc, "new") == "New (Sealed)", safe_desc
+
+    # Truly used sets must still be rejected
+    for used_title, used_desc, raw in (
+        ("LEGO 21348 używany kompletny", "", ""),
+        ("LEGO 21348", "Zestaw raz złożony, komplet pudełko", ""),
+        ("LEGO 21348 zestaw używany", "", ""),
+        ("LEGO 21348 used complete", "", ""),
+        ("LEGO 21348", "Złożony raz i rozłożony do woreczków strunowych", ""),
+        ("LEGO 21348", "Stan idealny", "used"),
+    ):
+        assert classify_condition(used_title, used_desc, raw) is None, (used_title, used_desc, raw)
