@@ -141,6 +141,7 @@ PARTIAL_OR_ACCESSORY_KEYWORDS: tuple[str, ...] = (
     "wall mount",
     "naklejki do",
     "arkusz naklejek",
+    "łuk naklejek",
     "sticker sheet",
     "woreczek nr",
     "woreczki nr",

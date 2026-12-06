@@ -14,8 +14,18 @@ export default {
     const urlObj = new URL(request.url);
     const targetUrl = urlObj.searchParams.get("url");
 
-    if (!targetUrl) {
-      return new Response("LEGO Tracker Relay OK. Pass ?url=https://...", { status: 200 });
+    if (!targetUrl || urlObj.searchParams.get("health") === "1") {
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          colo: request.cf?.colo || null,
+          country: request.cf?.country || null,
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
     }
 
     if (env.PROXY_SECRET) {
@@ -33,6 +43,10 @@ export default {
     );
     headers.set("Accept", request.headers.get("Accept") || "text/html,application/json,*/*;q=0.8");
     headers.set("Accept-Language", "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7");
+    const referer = request.headers.get("Referer");
+    if (referer) {
+      headers.set("Referer", referer);
+    }
 
     try {
       const response = await fetch(targetUrl, {

@@ -128,7 +128,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             "• <code>brickmerge.de</code> (only EU stores shipping to PL)\n"
             "• <code>smyk.com</code>, <code>empik.com</code>, <code>mediaexpert.pl</code>\n\n"
             "<b>Optional Per-Site Only (disabled globally, enabled via per-site price rules):</b>\n"
-            "• <code>bricklink.com</code> (New + Sealed + Complete, EU), <code>ebay.pl</code> (EU Buy It Now)\n\n"
+            "• <code>bricklink.com</code> (New + Sealed + Complete, EU), <code>ebay.pl</code> (Condition: New, EU Buy It Now)\n\n"
             "<b>Commands:</b>\n"
             "• /add — Add a set interactively (All Sites or a specific website)\n"
             "• <code>/add 21348 - 1500</code> — Quick add for all sites (0 – 1500 PLN)\n"
@@ -872,7 +872,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             item_p = float(r.get("item_price_pln") or round(total_p - float(deliv_p or 0), 2))
 
             if not deliv_known or deliv_p is None:
-                deliv_part = "delivery unknown"
+                deliv_part = "⚠️ <b>delivery unknown</b>"
             elif float(deliv_p) == 0:
                 deliv_part = "free delivery"
             elif deliv_is_est:

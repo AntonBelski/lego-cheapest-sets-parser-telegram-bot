@@ -874,7 +874,7 @@ class LegoMonitorService:
                 f"<b>{off.delivery_price_pln:.2f} PLN est. EU delivery</b>"
             )
         elif off.delivery_price_pln is None:
-            deliv_part = "delivery unknown"
+            deliv_part = "⚠️ <b>delivery unknown</b>"
         elif off.delivery_price_pln == 0:
             deliv_part = "free delivery"
         else:
@@ -946,7 +946,7 @@ class LegoMonitorService:
                 f"{best.item_price_pln:.2f} PLN + <b>{best.delivery_price_pln:.2f} PLN estimated EU delivery</b>"
             )
         elif best.delivery_price_pln is None:
-            detail_parts_html.append("delivery price unknown")
+            detail_parts_html.append("⚠️ <b>delivery price unknown</b>")
         elif best.delivery_price_pln == 0:
             detail_parts_html.append("free delivery")
         else:

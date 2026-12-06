@@ -1,0 +1,8 @@
+{
+  "name": "lego-tracker-eu-proxy",
+  "main": "cloudflare_worker_proxy.js",
+  "compatibility_date": "2026-01-01",
+  "placement": {
+    "region": "aws:eu-central-1"
+  }
+}

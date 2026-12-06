@@ -3,24 +3,15 @@ from __future__ import annotations
 import logging
 import re
 from typing import Optional
-from bs4 import BeautifulSoup
+from urllib.parse import quote
 
+from bot.config import settings
 from bot.models import Offer
 from bot.scrapers.base import BaseScraper, detect_currency, parse_price_number
 from bot.services.currency import currency_converter
-from bot.services.filter import (
-    contains_set_number,
-    is_authentic_and_complete_set,
-)
 from bot.services.http_client import http_client
 
 logger = logging.getLogger(__name__)
-
-# Average tracked courier delivery cost to Poland for LEGO sets from personal sellers:
-# - ~15 EUR (~65 PLN) for DHL Paket / DPD / GLS across the EU
-# - ~18 PLN for InPost / courier within Poland
-ESTIMATED_EU_DELIVERY_PLN = 65.0
-ESTIMATED_PL_DELIVERY_PLN = 18.0
 
 EU_COUNTRIES: set[str] = {
     "austria", "at",
@@ -58,9 +49,11 @@ class BricklinkScraper(BaseScraper):
     Parser for bricklink.com for a specific LEGO set (`S={set_number}-1`):
     1) Resolves BrickLink internal item ID (`idItem`) from the set catalog page.
     2) Paginates through BrickLink's `catalogifs.ajax` JSON endpoint (`reg=-1` EU only,
-       `cond=N&ii=0&ic=0`, `rpp=100&pi=1..N`).
-    3) Converts store prices from EUR/USD/GBP/PLN to PLN via real-time NBP rates.
-    4) Adds estimated EU/PL delivery cost (`delivery_is_estimated=True`).
+       `ss=PL` ships to Poland, `cond=N&ii=0&ic=0&is=1`, `rpp=100&pi=1..N`).
+    3) Converts native store inventory prices (`mInvSalePrice`) from EUR/USD/GBP/CZK/PLN
+       directly to PLN via real-time NBP rates.
+    4) Leaves delivery price as unknown (`delivery_price_pln=None`) because catalogifs.ajax
+       does not expose shipping fees.
     """
 
     source_name = "bricklink.com"
@@ -89,6 +82,7 @@ class BricklinkScraper(BaseScraper):
         s_status, s_payload = await http_client.get_json(
             search_ajax_url,
             headers={"Referer": catalog_url},
+            prefer_cf_worker=True,
         )
         if s_status == 200 and isinstance(s_payload, dict):
             type_list = (s_payload.get("result") or {}).get("typeList") or []
@@ -105,6 +99,7 @@ class BricklinkScraper(BaseScraper):
             status, html, _ = await http_client.get_text(
                 catalog_url,
                 use_jina_html_on_block=False,
+                prefer_cf_worker=True,
             )
             if status != 200 or not html:
                 self._record_failure(f"HTTP {status} on {catalog_url}")
@@ -118,18 +113,21 @@ class BricklinkScraper(BaseScraper):
 
         offers: list[Offer] = []
 
+        logged_sample_price = False
         if item_id:
             max_pages = 5
             for page in range(1, max_pages + 1):
-                # Filter: cond=N (New), ii=0 (no incomplete), ic=0 (complete/sealed only), reg=-1 (European Union), iconly=0, pi={page}
+                # Filter: cond=N (New), ii=0 (no incomplete), ic=0 (complete), is=1 (sealed),
+                #         reg=-1 (European Union), ss=PL (ships to Poland), iconly=0, pi={page}
                 ajax_url = (
                     f"https://www.bricklink.com/ajax/clone/catalogifs.ajax"
-                    f"?itemid={item_id}&cond=N&ii=0&ic=0&reg=-1&iconly=0&rpp=100&pi={page}"
+                    f"?itemid={item_id}&cond=N&ii=0&ic=0&is=1&reg=-1&ss=PL&iconly=0&rpp=100&pi={page}"
                 )
                 self._record_url(ajax_url)
                 ajax_status, payload = await http_client.get_json(
                     ajax_url,
                     headers={"Referer": catalog_url},
+                    prefer_cf_worker=True,
                 )
                 if ajax_status != 200 or not isinstance(payload, dict):
                     self._record_failure(f"HTTP {ajax_status} on {ajax_url}")
@@ -163,10 +161,20 @@ class BricklinkScraper(BaseScraper):
 
                     desc = str(row.get("strDesc", "")).strip()
                     raw_price_str = str(
-                        row.get("mDisplaySalePrice")
-                        or row.get("mInvSalePrice")
+                        row.get("mInvSalePrice")
+                        or row.get("mDisplaySalePrice")
                         or ""
                     )
+                    if page == 1 and not logged_sample_price and raw_price_str:
+                        logger.info(
+                            "BrickLink %s sample lot %s: mInvSalePrice=%r, mDisplaySalePrice=%r, cf_worker_active=%s",
+                            set_number,
+                            row.get("idInv"),
+                            row.get("mInvSalePrice"),
+                            row.get("mDisplaySalePrice"),
+                            bool(settings.cf_worker_proxy_url),
+                        )
+                        logged_sample_price = True
                     orig_price = parse_price_number(raw_price_str)
                     if not orig_price:
                         continue
@@ -188,17 +196,10 @@ class BricklinkScraper(BaseScraper):
                     store_username = str(
                         row.get("strSellerUsername") or ""
                     ).strip()
-                    from urllib.parse import quote
                     buy_url = (
                         f"https://store.bricklink.com/{quote(store_username, safe='')}#/shop?o=%7B%22invID%22%3A%22{lot_id}%22%7D"
                         if store_username
                         else catalog_url
-                    )
-
-                    est_deliv = (
-                        ESTIMATED_PL_DELIVERY_PLN
-                        if seller_country.lower() in ("poland", "pl") or seller_country_code == "pl"
-                        else ESTIMATED_EU_DELIVERY_PLN
                     )
 
                     offers.append(
@@ -216,8 +217,8 @@ class BricklinkScraper(BaseScraper):
                             item_price_original=orig_price,
                             currency_original=curr,
                             item_price_pln=item_price_pln,
-                            delivery_price_pln=est_deliv,
-                            delivery_is_estimated=True,
+                            delivery_price_pln=None,
+                            delivery_is_estimated=False,
                             delivery_time=f"Ships from {seller_country}"
                             if seller_country
                             else "BrickLink Seller (EU)",

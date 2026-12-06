@@ -17,9 +17,6 @@ from bot.services.http_client import http_client
 
 logger = logging.getLogger(__name__)
 
-# Average tracked EU cross-border parcel shipping for LEGO sets to Poland (~15 EUR)
-ESTIMATED_EBAY_EU_DELIVERY_PLN = 65.0
-
 NON_EU_KEYWORDS: tuple[str, ...] = (
     "united states",
     "stany zjednoczone",
@@ -36,11 +33,75 @@ NON_EU_KEYWORDS: tuple[str, ...] = (
     "japan",
     "japonia",
     "hong kong",
+    "hongkong",
+    "korea",
+    "tajwan",
+    "taiwan",
+    "turcja",
+    "turkey",
+    "izrael",
+    "israel",
+    "nowa zelandia",
+    "new zealand",
     "switzerland",
     "szwajcaria",
     "schweiz",
     "norway",
     "norwegia",
+)
+
+_EBAY_REJECT_CONDITION_MARKERS: tuple[str, ...] = (
+    "nowy: inny",
+    "nowy (inny)",
+    "new (other)",
+    "new other",
+    "open box",
+    "otwarte",
+    "używany",
+    "używane",
+    "używana",
+    "used",
+    "pre-owned",
+    "gebraucht",
+    "odnowiony",
+    "refurbished",
+    "uszkodzony",
+    "for parts",
+    "1500",
+    "2000",
+    "2500",
+    "3000",
+    "4000",
+    "5000",
+    "6000",
+    "7000",
+)
+
+_EBAY_BRAND_NEW_STATUSES: frozenset[str] = frozenset(
+    {
+        "fabrycznie nowy",
+        "nowy",
+        "nowe",
+        "brand new",
+        "new",
+        "neu",
+        "neuf",
+        "nuovo",
+        "nuevo",
+        "1000",
+    }
+)
+
+_SHIPPING_ROW_KEYWORDS: tuple[str, ...] = (
+    "wysyłk",
+    "dostaw",
+    "shipping",
+    "versand",
+    "postage",
+    "delivery",
+    "livraison",
+    "spedizione",
+    "envío",
 )
 
 
@@ -54,10 +115,60 @@ def _is_non_eu_listing(text: str, currency: str) -> bool:
     return False
 
 
+def _is_ebay_brand_new_condition(cond_raw: str) -> bool:
+    """
+    Strictly enforce website Condition: New (`LH_ItemCondition=1000`), rejecting
+    `Nowy: inny` (1500), Used (3000+), Refurbished, and For Parts statuses.
+    """
+    cleaned = (cond_raw or "").strip()
+    if not cleaned:
+        return True
+    primary = re.split(r"[|·]", cleaned, maxsplit=1)[0].strip().lower()
+    if not primary:
+        return True
+    if any(marker in primary for marker in _EBAY_REJECT_CONDITION_MARKERS):
+        return False
+    if primary in _EBAY_BRAND_NEW_STATUSES:
+        return True
+    return classify_condition(raw_condition=primary) == "New (Sealed)"
+
+
+async def _parse_ebay_shipping_pln(ship_txt: str, default_curr: str) -> Optional[float]:
+    """Parse real delivery cost from an eBay shipping text snippet, or None if unspecified."""
+    cleaned = (ship_txt or "").strip()
+    if not cleaned:
+        return None
+    if re.search(r"bezpłatna|darmowa|\bfree\b|kostenlos|gratuite|\bgratis\b", cleaned, flags=re.I):
+        return 0.0
+    if re.search(
+        r"nie została określona|nie podano|not specified|odbiór osobisty|local pickup|selbstabholung",
+        cleaned,
+        flags=re.I,
+    ):
+        return None
+    ship_num = parse_price_number(cleaned)
+    if ship_num is None:
+        return None
+    ship_curr = detect_currency(cleaned, default=default_curr)
+    return await currency_converter.to_pln(ship_num, ship_curr)
+
+
+def _extract_ebay_seller_name(attr_rows: list[str]) -> str:
+    """Extract seller username from `.s-card__attribute-row` metadata when available."""
+    for row in attr_rows:
+        if re.search(r"pozytywn|positive", row, flags=re.I):
+            m = re.match(r"^([^\s(]+)\s+\d", row.strip())
+            if m:
+                return f"eBay: {m.group(1).strip()}"
+    return "eBay Seller (ships to PL)"
+
+
 class EbayScraper(BaseScraper):
     """
     Parser for ebay.pl (covering Polish & European Union eBay sellers shipping to Poland).
-    Filters strictly to EU sellers (`LH_PrefLoc=3`) and adds estimated EU delivery when unknown.
+    Filters strictly to EU sellers (`LH_PrefLoc=3`), Buy It Now (`LH_BIN=1`), and
+    website Condition: New (`LH_ItemCondition=1000`). Uses real delivery price when listed
+    on eBay or leaves delivery unknown (`delivery_price_pln=None`).
     """
 
     source_name = "ebay.pl"
@@ -73,23 +184,22 @@ class EbayScraper(BaseScraper):
             for page in (1, 2, 3):
                 urls_to_fetch.append(
                     f"https://www.ebay.pl/sch/i.html?_nkw=LEGO+{set_number}"
-                    f"&LH_ItemCondition=1000%7C1500&LH_BIN=1&LH_PrefLoc=3&_sop=15&_ipg=120&_pgn={page}"
+                    f"&LH_ItemCondition=1000&LH_BIN=1&LH_PrefLoc=3&_sop=15&_ipg=120&_pgn={page}"
                 )
             urls_to_fetch.append(
                 f"https://www.ebay.pl/sch/i.html?_nkw=LEGO+{set_number}"
-                f"&LH_ItemCondition=1000%7C1500&LH_BIN=1&LH_PrefLoc=3&_sop=10&_ipg=120&_pgn=1"
+                f"&LH_ItemCondition=1000&LH_BIN=1&LH_PrefLoc=3&_sop=10&_ipg=120&_pgn=1"
             )
         else:
-            # 5-minute run: check Newly Listed (_sop=10) AND Lowest Price+Shipping (_sop=15)
+            # 15-minute run: check Newly Listed (_sop=10) AND Lowest Price+Shipping (_sop=15)
             urls_to_fetch = [
                 f"https://www.ebay.pl/sch/i.html?_nkw=LEGO+{set_number}"
-                f"&LH_ItemCondition=1000%7C1500&LH_BIN=1&LH_PrefLoc=3&_sop=10&_ipg=120&_pgn=1",
+                f"&LH_ItemCondition=1000&LH_BIN=1&LH_PrefLoc=3&_sop=10&_ipg=120&_pgn=1",
                 f"https://www.ebay.pl/sch/i.html?_nkw=LEGO+{set_number}"
-                f"&LH_ItemCondition=1000%7C1500&LH_BIN=1&LH_PrefLoc=3&_sop=15&_ipg=120&_pgn=1",
+                f"&LH_ItemCondition=1000&LH_BIN=1&LH_PrefLoc=3&_sop=15&_ipg=120&_pgn=1",
             ]
 
         offers: list[Offer] = []
-        any_200 = False
 
         for url in urls_to_fetch:
             self._record_url(url)
@@ -100,7 +210,6 @@ class EbayScraper(BaseScraper):
             if status != 200 or not html:
                 self._record_failure(f"HTTP {status} on {url}")
                 continue
-            any_200 = True
 
             page_offers, count_raw_items = await self._parse_ebay_html(
                 html, set_number, msrp_pln
@@ -113,97 +222,95 @@ class EbayScraper(BaseScraper):
 
         if offers:
             self.last_error = None
-            return offers
-
-        # Automatic eBay Partner Index fallback (picclick.de) when direct eBay.pl blocks datacenter IPs
-        fb_ok, fb_offers = await self._fetch_via_picclick(set_number, msrp_pln)
-        if fb_ok:
-            self.last_error = None
-            return fb_offers
         return offers
 
-    async def _fetch_via_picclick(
+    async def _build_offer_from_fields(
         self,
+        *,
+        idx: int,
         set_number: str,
         msrp_pln: Optional[float],
-    ) -> tuple[bool, list[Offer]]:
-        url = f"https://picclick.de/?q=LEGO+{set_number}"
-        self._record_url(url)
-        status, html, _ = await http_client.get_text(
-            url,
-            use_jina_html_on_block=False,
+        title: str,
+        href: str,
+        price_raw: str,
+        cond_raw: str,
+        loc_text: str,
+        ship_txt: str,
+        store_name: str,
+        img_url: Optional[str],
+    ) -> Optional[Offer]:
+        cleaned_title = re.sub(
+            r"\s*(?:Otwiera się w nowym oknie lub nowej karcie|Opens in a new window or tab)\s*$",
+            "",
+            (title or "").strip(),
+            flags=re.I,
         )
-        if status != 200 or not html:
-            return False, []
+        cleaned_title = re.sub(
+            r"^(?:Nowa oferta|New Listing)[:\s]*",
+            "",
+            cleaned_title,
+            flags=re.I,
+        ).strip()
+        if not cleaned_title or "shop on ebay" in cleaned_title.lower():
+            return None
+        if "lego" not in cleaned_title.lower():
+            return None
+        if not contains_set_number(cleaned_title, set_number):
+            return None
 
-        soup = BeautifulSoup(html, "lxml")
-        cards = soup.select("ul.items li, li[id^='item-']")
-        offers: list[Offer] = []
+        clean_href = (href or "").split("?")[0].strip()
+        if not clean_href or "/itm/" not in clean_href.lower():
+            return None
 
-        for idx, card in enumerate(cards):
-            raw_id = str(card.get("id") or "")
-            item_id = raw_id.replace("item-", "").strip()
-            if not item_id.isdigit():
-                continue
+        raw_price_text = (price_raw or "").strip()
+        if not raw_price_text or " do " in raw_price_text.lower() or " to " in raw_price_text.lower():
+            return None
 
-            title_el = card.select_one("h3, a[title]")
-            title = (
-                title_el.get_text(" ", strip=True)
-                if title_el
-                else card.get_text(" ", strip=True)[:120]
-            )
-            if not contains_set_number(title, set_number):
-                continue
+        orig_price = parse_price_number(raw_price_text)
+        if not orig_price:
+            return None
+        curr = detect_currency(raw_price_text, default="PLN")
 
-            price_el = card.select_one(".price, strong")
-            price_text = price_el.get_text(" ", strip=True) if price_el else card.get_text(" ", strip=True)
-            # Only include Buy It Now listings (skip auction-only)
-            if "buy it now" not in price_text.lower() and "sofort-kaufen" not in price_text.lower():
-                continue
+        if _is_non_eu_listing(loc_text, curr):
+            return None
 
-            orig_price = parse_price_number(price_text)
-            if not orig_price:
-                continue
-            curr = detect_currency(price_text, default="EUR")
-            card_text = card.get_text(" ", strip=True)
-            if _is_non_eu_listing(card_text, curr):
-                continue
-            item_price_pln = await currency_converter.to_pln(orig_price, curr)
+        if not _is_ebay_brand_new_condition(cond_raw):
+            return None
 
-            if not is_authentic_and_complete_set(
-                title=title,
-                set_number=set_number,
-                msrp_pln=msrp_pln,
-                item_price_pln=item_price_pln,
-            ):
-                continue
+        item_price_pln = await currency_converter.to_pln(orig_price, curr)
+        if not is_authentic_and_complete_set(
+            title=cleaned_title,
+            description=cond_raw,
+            set_number=set_number,
+            msrp_pln=msrp_pln,
+            item_price_pln=item_price_pln,
+        ):
+            return None
 
-            cond = classify_condition(raw_condition="new")
-            if not cond:
-                continue
+        delivery_pln = await _parse_ebay_shipping_pln(ship_txt, curr)
+        ext_id_match = re.search(r"/itm/(?:[^/]+/)?(\d+)", clean_href)
+        ext_id = ext_id_match.group(1) if ext_id_match else f"ebay-{idx}"
 
-            img_el = card.select_one("img[src]")
-            img_url = str(img_el.get("src", "")) if img_el else None
-
-            offers.append(
-                Offer(
-                    set_number=set_number,
-                    title=title[:120],
-                    source=self.source_name,
-                    store_name="eBay EU Seller (Buy It Now)",
-                    url=f"https://www.ebay.pl/itm/{item_id}",
-                    external_id=item_id,
-                    item_price_original=orig_price,
-                    currency_original=curr,
-                    item_price_pln=item_price_pln,
-                    delivery_price_pln=ESTIMATED_EBAY_EU_DELIVERY_PLN,
-                    delivery_is_estimated=True,
-                    delivery_time="EU Shipping (3-7 dni)",
-                    condition=cond,
-                    image_url=img_url,
-                )
-            )
-        return True, offers
+        return Offer(
+            set_number=set_number,
+            title=cleaned_title,
+            source=self.source_name,
+            store_name=store_name,
+            url=clean_href,
+            external_id=ext_id,
+            item_price_original=orig_price,
+            currency_original=curr,
+            item_price_pln=item_price_pln,
+            delivery_price_pln=delivery_pln,
+            delivery_is_estimated=False,
+            delivery_time=(
+                "EU / International (3-7 dni)"
+                if delivery_pln is not None
+                else "Shipping cost not specified on eBay"
+            ),
+            condition="New (Sealed)",
+            image_url=img_url,
+        )
 
     async def _parse_ebay_html(
         self,
@@ -214,100 +321,93 @@ class EbayScraper(BaseScraper):
         soup = BeautifulSoup(html, "lxml")
         offers: list[Offer] = []
 
+        # Modern eBay search layout: `ul.srp-results li.s-card`
+        cards = soup.select("ul.srp-results li.s-card")
+        if cards:
+            for idx, card in enumerate(cards):
+                title_el = card.select_one(".s-card__title")
+                link_el = card.select_one("a.s-card__link[href]")
+                price_el = card.select_one(".s-card__price")
+                if not title_el or not link_el or not price_el:
+                    continue
+
+                subtitle_el = card.select_one(".s-card__subtitle")
+                cond_raw = subtitle_el.get_text(" ", strip=True) if subtitle_el else ""
+
+                attr_rows = [
+                    r.get_text(" ", strip=True)
+                    for r in card.select(".s-card__attribute-row")
+                ]
+                loc_text = next(
+                    (
+                        r
+                        for r in attr_rows
+                        if re.match(r"^(?:z:|from\s|aus\s|lokalizacja:)", r.strip(), flags=re.I)
+                    ),
+                    "",
+                )
+                ship_txt = next(
+                    (
+                        r
+                        for r in attr_rows
+                        if "kupon" not in r.lower()
+                        and "coupon" not in r.lower()
+                        and any(kw in r.lower() for kw in _SHIPPING_ROW_KEYWORDS)
+                    ),
+                    "",
+                )
+                img_el = card.select_one("img.s-card__image, img[src]")
+                img_url = str(img_el.get("src", "")) if img_el else None
+
+                offer = await self._build_offer_from_fields(
+                    idx=idx,
+                    set_number=set_number,
+                    msrp_pln=msrp_pln,
+                    title=title_el.get_text(" ", strip=True),
+                    href=str(link_el.get("href", "")),
+                    price_raw=price_el.get_text(" ", strip=True),
+                    cond_raw=cond_raw,
+                    loc_text=loc_text,
+                    ship_txt=ship_txt,
+                    store_name=_extract_ebay_seller_name(attr_rows),
+                    img_url=img_url,
+                )
+                if offer is not None:
+                    offers.append(offer)
+            return offers, len(cards)
+
+        # Legacy eBay search layout fallback: `li.s-item, div.s-item__wrapper`
         items = soup.select("li.s-item, div.s-item__wrapper")
         for idx, item in enumerate(items):
             title_el = item.select_one(".s-item__title")
-            if not title_el:
-                continue
-            title = title_el.get_text(" ", strip=True)
-            title = re.sub(r"^Nowa oferta[:\s]*", "", title, flags=re.I).strip()
-            if not title or "shop on ebay" in title.lower():
-                continue
-
-            if not contains_set_number(title, set_number):
-                continue
-
             link_el = item.select_one("a.s-item__link[href]")
-            if not link_el:
-                continue
-            href = str(link_el.get("href", "")).split("?")[0].strip()
-            if not href:
-                continue
-
             price_el = item.select_one(".s-item__price")
-            if not price_el:
+            if not title_el or not link_el or not price_el:
                 continue
-            price_raw = price_el.get_text(" ", strip=True)
-            if " do " in price_raw.lower() or " to " in price_raw.lower():
-                continue
-
-            orig_price = parse_price_number(price_raw)
-            if not orig_price:
-                continue
-            curr = detect_currency(price_raw, default="PLN")
-            loc_el = item.select_one(".s-item__location, .s-item__itemLocation")
-            loc_text = loc_el.get_text(" ", strip=True) if loc_el else ""
-            if _is_non_eu_listing(loc_text, curr):
-                continue
-            item_price_pln = await currency_converter.to_pln(orig_price, curr)
 
             subtitle_el = item.select_one(".s-item__subtitle, .SECONDARY_INFO")
             cond_raw = subtitle_el.get_text(" ", strip=True) if subtitle_el else ""
-
-            if not is_authentic_and_complete_set(
-                title=title,
-                description=cond_raw,
-                set_number=set_number,
-                msrp_pln=msrp_pln,
-                item_price_pln=item_price_pln,
-            ):
-                continue
-
-            cond = classify_condition(raw_condition=cond_raw)
-            if not cond:
-                continue
-
+            loc_el = item.select_one(".s-item__location, .s-item__itemLocation")
+            loc_text = loc_el.get_text(" ", strip=True) if loc_el else ""
             ship_el = item.select_one(".s-item__shipping, .s-item__logisticsCost")
-            delivery_pln: Optional[float] = None
-            delivery_is_est = False
-            if ship_el:
-                ship_txt = ship_el.get_text(" ", strip=True)
-                if re.search(r"bezpłatna|darmowa|free", ship_txt, flags=re.I):
-                    delivery_pln = 0.0
-                else:
-                    ship_num = parse_price_number(ship_txt)
-                    if ship_num is not None:
-                        ship_curr = detect_currency(ship_txt, default=curr)
-                        delivery_pln = await currency_converter.to_pln(
-                            ship_num, ship_curr
-                        )
-            if delivery_pln is None:
-                delivery_pln = ESTIMATED_EBAY_EU_DELIVERY_PLN
-                delivery_is_est = True
-
+            ship_txt = ship_el.get_text(" ", strip=True) if ship_el else ""
             img_el = item.select_one(".s-item__image-img, img")
             img_url = str(img_el.get("src", "")) if img_el else None
 
-            ext_id_match = re.search(r"/itm/(?:[^/]+/)?(\d+)", href)
-            ext_id = ext_id_match.group(1) if ext_id_match else f"ebay-{idx}"
-
-            offers.append(
-                Offer(
-                    set_number=set_number,
-                    title=title,
-                    source=self.source_name,
-                    store_name="eBay Seller (ships to PL)",
-                    url=href,
-                    external_id=ext_id,
-                    item_price_original=orig_price,
-                    currency_original=curr,
-                    item_price_pln=item_price_pln,
-                    delivery_price_pln=delivery_pln,
-                    delivery_is_estimated=delivery_is_est,
-                    delivery_time="EU / International (3-7 dni)",
-                    condition=cond,
-                    image_url=img_url,
-                )
+            offer = await self._build_offer_from_fields(
+                idx=idx,
+                set_number=set_number,
+                msrp_pln=msrp_pln,
+                title=title_el.get_text(" ", strip=True),
+                href=str(link_el.get("href", "")),
+                price_raw=price_el.get_text(" ", strip=True),
+                cond_raw=cond_raw,
+                loc_text=loc_text,
+                ship_txt=ship_txt,
+                store_name="eBay Seller (ships to PL)",
+                img_url=img_url,
             )
+            if offer is not None:
+                offers.append(offer)
 
         return offers, len(items)

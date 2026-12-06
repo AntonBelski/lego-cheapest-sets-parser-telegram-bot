@@ -229,7 +229,7 @@ def format_logged_url_with_browser_link(url: str, set_number: str) -> str:
             web_url = f"https://www.vinted.pl/catalog?search_text=lego%20{set_number}&status_ids[]=6&status_ids[]=1&order=newest_first"
         return f"{u} ({web_url})"
     if "bricklink.com/ajax/clone/" in u:
-        web_url = f'https://www.bricklink.com/v2/catalog/catalogitem.page?S={set_number}-1#T=S&O={{"cond":"N","ii":0,"ic":0,"reg":"-1","iconly":0}}'
+        web_url = f'https://www.bricklink.com/v2/catalog/catalogitem.page?S={set_number}-1#T=S&O={{"cond":"N","ii":0,"ic":0,"is":1,"reg":"-1","ss":"PL","iconly":0}}'
         return f"{u} ({web_url})"
     return u
 
@@ -419,7 +419,7 @@ class Offer:
         - Known paid delivery: '1264.99 PLN (1250.00 PLN + 14.99 PLN delivery)'
         """
         if self.delivery_price_pln is None:
-            base = f"{self.total_price_pln:.2f} PLN (delivery price unknown)"
+            base = f"{self.total_price_pln:.2f} PLN (⚠️ delivery price unknown)"
         elif self.delivery_price_pln == 0:
             base = f"{self.total_price_pln:.2f} PLN (free delivery)"
         elif self.delivery_is_estimated:

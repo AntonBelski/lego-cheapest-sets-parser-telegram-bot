@@ -169,7 +169,7 @@ def test_delivery_and_retirement_formatting() -> None:
         delivery_price_pln=None,
     )
     assert offer_unknown_deliv.total_price_pln == 1500.0
-    assert "(delivery price unknown)" in offer_unknown_deliv.formatted_price
+    assert "(⚠️ delivery price unknown)" in offer_unknown_deliv.formatted_price
 
     offer_paid_deliv = Offer(
         set_number="21348",
@@ -1802,8 +1802,13 @@ async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and
     db = Database(tmp_path / "bl_optional.db")
     await db.init()
 
-    # 1) Verify BricklinkScraper keeps ONLY codeNew='N' AND codeComplete='S' (New + Sealed + Complete)
+    # 1) Verify BricklinkScraper keeps ONLY codeNew='N' AND codeComplete='S' (New + Sealed + Complete),
+    #    passes ss=PL&is=1 and prefer_cf_worker=True, prefers mInvSalePrice, and marks delivery unknown (None).
+    called_bl_urls: list[str] = []
+
     async def fake_bl_get_json(url: str, **kwargs):
+        called_bl_urls.append(url)
+        assert kwargs.get("prefer_cf_worker") is True
         if "searchproduct.ajax" in url:
             return 200, {
                 "result": {
@@ -1813,6 +1818,7 @@ async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and
                 }
             }
         if "catalogifs.ajax" in url:
+            assert "ss=PL" in url and "is=1" in url
             return 200, {
                 "total_count": 4,
                 "list": [
@@ -1820,7 +1826,8 @@ async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and
                         "idInv": 1001,
                         "codeNew": "N",
                         "codeComplete": "S",
-                        "mDisplaySalePrice": "PLN 1,450.00",
+                        "mDisplaySalePrice": "USD 299.04",
+                        "mInvSalePrice": "PLN 1,450.00",
                         "strSellerCountryName": "Poland",
                         "strSellerCountryCode": "PL",
                         "strStorename": "SealedPL",
@@ -1866,6 +1873,12 @@ async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and
     assert len(bl_offers) == 1
     assert bl_offers[0].external_id == "1001"
     assert bl_offers[0].condition == "New (Sealed)"
+    assert bl_offers[0].currency_original == "PLN"
+    assert bl_offers[0].item_price_pln == 1450.00
+    assert bl_offers[0].delivery_price_pln is None
+    assert bl_offers[0].delivery_is_estimated is False
+    assert bl_offers[0].total_price_pln == 1450.00
+    assert any("catalogifs.ajax" in u and "ss=PL" in u and "is=1" in u for u in called_bl_urls)
 
     # 2) Verify monitor does NOT run BrickLink/eBay for global-only subscriptions,
     #    but DOES run BrickLink when a per-site bricklink.com rule is configured.
@@ -1906,3 +1919,166 @@ async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and
     called_sources.clear()
     await monitor.scan_single_set_with_reports("21348", force_full_scan=False)
     assert called_sources == ["olx.pl", "bricklink.com"]
+
+
+@pytest.mark.asyncio
+async def test_ebay_scraper_strict_condition_new_modern_dom_and_delivery_matching(
+    monkeypatch,
+) -> None:
+    import bot.scrapers.ebay as ebay_mod
+    from bot.models import PriceStats, SitePriceRange
+
+    modern_html = """
+    <html><body>
+      <ul class="srp-results">
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/377613002407?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">Lego Ideas 21348 Dungeons &amp; Dragons - nowe Otwiera się w nowym oknie lub nowej karcie</div>
+          <div class="s-card__subtitle">Fabrycznie nowy | Sprzedawca: prywatny</div>
+          <div class="s-card__price">1 380,00 zł</div>
+          <div class="s-card__attribute-row">+ 40,00 zł za wysyłkę</div>
+          <div class="s-card__attribute-row">z: Niemcy</div>
+          <div class="s-card__attribute-row">zokki94 100% pozytywnych (39)</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/111222333444?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">LEGO Ideas 21348 Dungeons &amp; Dragons - Brand New</div>
+          <div class="s-card__subtitle">Fabrycznie nowy | Sprzedawca: firma</div>
+          <div class="s-card__price">1 350,00 zł</div>
+          <div class="s-card__attribute-row">Bezpłatna wysyłka</div>
+          <div class="s-card__attribute-row">z: Polska</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/555666777888?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">LEGO Ideas 21348 Dungeons &amp; Dragons - Nowy</div>
+          <div class="s-card__subtitle">Fabrycznie nowy | Sprzedawca: prywatny</div>
+          <div class="s-card__price">1 380,00 zł</div>
+          <div class="s-card__attribute-row">Wysyłka nie została określona</div>
+          <div class="s-card__attribute-row">z: Niemcy</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/999000111222?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">LEGO Ideas 21348 Dungeons &amp; Dragons Open Box</div>
+          <div class="s-card__subtitle">Nowy: inny (zobacz szczegóły) | Sprzedawca: prywatny</div>
+          <div class="s-card__price">1 200,00 zł</div>
+          <div class="s-card__attribute-row">Bezpłatna wysyłka</div>
+          <div class="s-card__attribute-row">z: Niemcy</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/999000111333?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">LEGO Ideas 21348 Dungeons &amp; Dragons Used</div>
+          <div class="s-card__subtitle">Używany | Sprzedawca: prywatny</div>
+          <div class="s-card__price">1 100,00 zł</div>
+          <div class="s-card__attribute-row">Bezpłatna wysyłka</div>
+          <div class="s-card__attribute-row">z: Niemcy</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/999000111444?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">LEGO Ideas 21348 Dungeons &amp; Dragons US</div>
+          <div class="s-card__subtitle">Fabrycznie nowy | Sprzedawca: firma</div>
+          <div class="s-card__price">1 200,00 zł</div>
+          <div class="s-card__attribute-row">z: Stany Zjednoczone</div>
+        </li>
+        <li class="s-card">
+          <a class="s-card__link" href="https://www.ebay.pl/itm/999000111555?_skw=LEGO+21348">Link</a>
+          <div class="s-card__title">Łuk naklejek LEGO z 21348 Lochy i smoki NOWOŚĆ</div>
+          <div class="s-card__subtitle">Fabrycznie nowy | Sprzedawca: prywatny</div>
+          <div class="s-card__price">88,94 zł</div>
+          <div class="s-card__attribute-row">+ 49,92 zł za wysyłkę</div>
+          <div class="s-card__attribute-row">z: Niemcy</div>
+        </li>
+      </ul>
+    </body></html>
+    """
+    requested_urls: list[str] = []
+
+    async def fake_get_text(url: str, **kwargs):
+        requested_urls.append(url)
+        return 200, modern_html if "_sop=10" in url else "<html><body></body></html>", {}
+
+    monkeypatch.setattr(ebay_mod.http_client, "get_text", fake_get_text)
+    offers = await ebay_mod.EbayScraper().fetch_offers("21348", msrp_pln=1549.99)
+
+    assert len(requested_urls) == 2
+    assert all("LH_ItemCondition=1000" in u and "1500" not in u and "picclick" not in u for u in requested_urls)
+
+    by_id = {o.external_id: o for o in offers}
+    assert set(by_id.keys()) == {"377613002407", "111222333444", "555666777888"}
+
+    paid = by_id["377613002407"]
+    assert paid.item_price_pln == 1380.0
+    assert paid.delivery_price_pln == 40.0
+    assert paid.total_price_pln == 1420.0
+    assert paid.delivery_is_estimated is False
+    assert paid.store_name == "eBay: zokki94"
+
+    free = by_id["111222333444"]
+    assert free.delivery_price_pln == 0.0
+    assert free.total_price_pln == 1350.0
+
+    unknown = by_id["555666777888"]
+    assert unknown.delivery_price_pln is None
+    assert unknown.delivery_is_estimated is False
+    assert unknown.total_price_pln == 1380.0
+
+    # Range check uses item+delivery when delivery exists, and set price when unknown
+    sub = Subscription(
+        id=1,
+        chat_id=1,
+        set_number="21348",
+        has_general_range=False,
+        set_name="Dungeons & Dragons: Red Dragon's Tale",
+        msrp_pln=1549.99,
+        site_ranges={
+            "ebay.pl": SitePriceRange(source="ebay.pl", price_from=0.0, price_to=1400.0)
+        },
+    )
+    assert sub.matches_price(paid.total_price_pln, source="ebay.pl") is False
+    assert sub.matches_price(free.total_price_pln, source="ebay.pl") is True
+    assert sub.matches_price(unknown.total_price_pln, source="ebay.pl") is True
+
+    # Unknown delivery is prominently highlighted in Telegram caption & offer lines
+    caption = LegoMonitorService.format_deal_notification_caption(
+        sub, unknown, [unknown], PriceStats(set_number="21348")
+    )
+    assert "⚠️ <b>delivery price unknown</b>" in caption
+    offer_line = LegoMonitorService._format_single_offer_html_line(1, unknown)
+    assert "⚠️ <b>delivery unknown</b>" in offer_line
+
+
+@pytest.mark.asyncio
+async def test_http_client_prefer_cf_worker_primary_and_fallback(monkeypatch) -> None:
+    import bot.services.http_client as hc_mod
+
+    client = hc_mod.AntiBlockHttpClient()
+    monkeypatch.setattr(hc_mod.settings, "cf_worker_proxy_url", "https://relay.example.workers.dev")
+    monkeypatch.setattr(hc_mod.settings, "cf_worker_secret", "topsecret")
+
+    async def no_sleep(domain):
+        return None
+
+    monkeypatch.setattr(client, "_throttle_domain", no_sleep)
+
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    async def fake_execute_get(url, headers, proxy, timeout, retry_on_429=False):
+        calls.append((url, dict(headers)))
+        if "relay.example.workers.dev" in url and "ok" in url:
+            return 200, '{"ok": true}', {}
+        if "relay.example.workers.dev" in url:
+            return 502, "bad gateway", {}
+        return 200, '{"direct": true}', {}
+
+    monkeypatch.setattr(client, "_execute_get", fake_execute_get)
+
+    st1, body1 = await client.get_json("https://www.bricklink.com/ajax/test?ok=1", prefer_cf_worker=True)
+    assert st1 == 200 and body1 == {"ok": True}
+    assert calls[0][0].startswith("https://relay.example.workers.dev/?url=")
+    assert calls[0][1].get("X-Proxy-Secret") == "topsecret"
+
+    calls.clear()
+    st2, body2 = await client.get_json("https://www.bricklink.com/ajax/test?fail=1", prefer_cf_worker=True)
+    assert st2 == 200 and body2 == {"direct": True}
+    assert len(calls) == 2
+    assert calls[0][0].startswith("https://relay.example.workers.dev/?url=")
+    assert calls[1][0] == "https://www.bricklink.com/ajax/test?fail=1"

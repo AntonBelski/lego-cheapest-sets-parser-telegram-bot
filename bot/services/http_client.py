@@ -49,8 +49,8 @@ class AntiBlockHttpClient:
         self._domain_locks: dict[str, asyncio.Lock] = {}
         self._domain_last_call: dict[str, float] = {}
         self._url_locks: dict[str, asyncio.Lock] = {}
-        # Cache key: (url, use_jina_html_on_block) -> (expires_at_monotonic, status, text, headers)
-        self._response_cache: dict[tuple[str, bool], tuple[float, int, str, dict[str, str]]] = {}
+        # Cache key: (url, use_jina_html_on_block, prefer_cf_worker) -> (expires_at_monotonic, status, text, headers)
+        self._response_cache: dict[tuple[str, bool, bool], tuple[float, int, str, dict[str, str]]] = {}
         self.total_requests_made: int = 0
         self.requests_by_domain: dict[str, int] = {}
 
@@ -100,11 +100,16 @@ class AntiBlockHttpClient:
                 await asyncio.sleep(wait_for)
             self._domain_last_call[domain] = time.monotonic()
 
-    def _get_cached(self, url: str, use_jina_html_on_block: bool) -> tuple[int, str, dict[str, str]] | None:
+    def _get_cached(
+        self,
+        url: str,
+        use_jina_html_on_block: bool,
+        prefer_cf_worker: bool = False,
+    ) -> tuple[int, str, dict[str, str]] | None:
         now = time.monotonic()
-        # A successful 200 cached under either flag can always be reused
+        # A successful 200 cached under either jina flag can be reused as long as prefer_cf_worker matches
         for flag in (use_jina_html_on_block, not use_jina_html_on_block):
-            entry = self._response_cache.get((url, flag))
+            entry = self._response_cache.get((url, flag, prefer_cf_worker))
             if entry and entry[0] > now:
                 if entry[1] == 200 or flag == use_jina_html_on_block:
                     return entry[1], entry[2], entry[3]
@@ -114,6 +119,7 @@ class AntiBlockHttpClient:
         self,
         url: str,
         use_jina_html_on_block: bool,
+        prefer_cf_worker: bool,
         status: int,
         text: str,
         headers: dict[str, str],
@@ -126,7 +132,12 @@ class AntiBlockHttpClient:
             expired = [k for k, v in self._response_cache.items() if v[0] <= now]
             for k in expired:
                 self._response_cache.pop(k, None)
-        self._response_cache[(url, use_jina_html_on_block)] = (now + ttl, status, text, headers)
+        self._response_cache[(url, use_jina_html_on_block, prefer_cf_worker)] = (
+            now + ttl,
+            status,
+            text,
+            headers,
+        )
 
     def _choose_proxy(self) -> str | None:
         if settings.proxy_urls:
@@ -166,6 +177,7 @@ class AntiBlockHttpClient:
         use_cf_worker_on_block: bool = True,
         use_jina_html_on_block: bool = True,
         use_cache: bool = True,
+        prefer_cf_worker: bool = False,
     ) -> tuple[int, str, dict[str, str]]:
         """
         Perform a GET request with TLS fingerprint impersonation, domain jitter,
@@ -173,14 +185,14 @@ class AntiBlockHttpClient:
         Returns (status_code, response_text, response_headers).
         """
         if use_cache:
-            cached = self._get_cached(url, use_jina_html_on_block)
+            cached = self._get_cached(url, use_jina_html_on_block, prefer_cf_worker)
             if cached is not None:
                 return cached
 
-        url_lock = self._get_url_lock(url)
+        url_lock = self._get_url_lock(f"{url}|cf={prefer_cf_worker}")
         async with url_lock:
             if use_cache:
-                cached = self._get_cached(url, use_jina_html_on_block)
+                cached = self._get_cached(url, use_jina_html_on_block, prefer_cf_worker)
                 if cached is not None:
                     return cached
 
@@ -189,15 +201,40 @@ class AntiBlockHttpClient:
             self.record_external_call(url)
 
             proxy = self._choose_proxy()
-            target_url, req_headers = self._build_target_url_and_headers(url, headers, use_cf_worker=False)
+            cf_primary_attempted = False
 
-            status, text, resp_headers = await self._execute_get(
-                target_url, req_headers, proxy, timeout, retry_on_429=(domain == "r.jina.ai")
-            )
+            if prefer_cf_worker and settings.cf_worker_proxy_url:
+                cf_primary_attempted = True
+                cf_url, cf_headers = self._build_target_url_and_headers(
+                    url, headers, use_cf_worker=True
+                )
+                status, text, resp_headers = await self._execute_get(
+                    cf_url, cf_headers, proxy, timeout, retry_on_429=(domain == "r.jina.ai")
+                )
+                if status in (0, 403, 405, 429, 502, 503):
+                    logger.warning(
+                        "Cloudflare Worker primary request failed (HTTP %d) for %s; falling back to direct",
+                        status,
+                        domain,
+                    )
+                    target_url, req_headers = self._build_target_url_and_headers(
+                        url, headers, use_cf_worker=False
+                    )
+                    self.record_external_call(url)
+                    status, text, resp_headers = await self._execute_get(
+                        target_url, req_headers, proxy, timeout, retry_on_429=(domain == "r.jina.ai")
+                    )
+            else:
+                target_url, req_headers = self._build_target_url_and_headers(url, headers, use_cf_worker=False)
+
+                status, text, resp_headers = await self._execute_get(
+                    target_url, req_headers, proxy, timeout, retry_on_429=(domain == "r.jina.ai")
+                )
 
             # 1. If blocked (403/429/503) and Cloudflare Worker relay is configured, retry through Worker
             if (
-                status in (0, 403, 429, 503)
+                not cf_primary_attempted
+                and status in (0, 403, 429, 503)
                 and use_cf_worker_on_block
                 and settings.cf_worker_proxy_url
             ):
@@ -273,7 +310,7 @@ class AntiBlockHttpClient:
                     status, text, resp_headers = 200, ao_text, ao_hdrs
 
             if use_cache:
-                self._set_cached(url, use_jina_html_on_block, status, text, resp_headers)
+                self._set_cached(url, use_jina_html_on_block, prefer_cf_worker, status, text, resp_headers)
             return status, text, resp_headers
 
     async def get_json(
@@ -281,6 +318,7 @@ class AntiBlockHttpClient:
         url: str,
         headers: dict[str, str] | None = None,
         timeout: float = 18.0,
+        prefer_cf_worker: bool = False,
     ) -> tuple[int, dict | list | None]:
         json_headers = {"Accept": "application/json, text/plain, */*"}
         if headers:
@@ -291,6 +329,7 @@ class AntiBlockHttpClient:
             headers=json_headers,
             timeout=timeout,
             use_jina_html_on_block=False,
+            prefer_cf_worker=prefer_cf_worker,
         )
         if status >= 400 or not text:
             return status, None
