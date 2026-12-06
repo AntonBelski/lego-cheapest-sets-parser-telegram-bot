@@ -21,11 +21,20 @@ from aiogram.types import (
 
 from bot.config import settings
 from bot.db import Database
-from bot.keyboards import main_menu_keyboard, set_actions_keyboard, subscriptions_list_keyboard
+from bot.keyboards import (
+    main_menu_keyboard,
+    set_actions_keyboard,
+    set_site_ranges_keyboard,
+    site_scope_picker_keyboard,
+    subscriptions_list_keyboard,
+)
 from bot.models import (
+    MONITORED_SITES,
+    Subscription,
     format_retirement_status_and_countdown,
     format_short_store_label,
     format_source_label,
+    normalize_source_name,
     sanitize_url_for_telegram,
 )
 from bot.services.chart import render_deal_card_with_chart
@@ -38,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 class SubscriptionForm(StatesGroup):
     waiting_for_set_number = State()
+    waiting_for_site_scope = State()
     waiting_for_price_from = State()
     waiting_for_price_to = State()
 
@@ -118,16 +128,19 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             "• <code>brickmerge.de</code> (only EU stores shipping to PL), <code>ebay.pl</code>, <code>bricklink.com</code>\n"
             "• <code>smyk.com</code>, <code>empik.com</code>, <code>mediaexpert.pl</code>\n\n"
             "<b>Commands:</b>\n"
-            "• /add — Add a set interactively (with <b>Skip</b> for 0 or ∞)\n"
-            "• <code>/add 21348 - 1500</code> — Quick add (Price From = 0 PLN, Price To = 1500 PLN)\n"
+            "• /add — Add a set interactively (All Sites or a specific website)\n"
+            "• <code>/add 21348 - 1500</code> — Quick add for all sites (0 – 1500 PLN)\n"
+            "• <code>/add 21348 lego.com - 1600</code> — Quick add/override for a specific website\n"
+            "• <code>/site 21348 olx 900 1300</code> — Set per-site price range (overrides general)\n"
+            "• <code>/site 21348</code> — Manage per-site price rules for a set\n"
             "• /list — View & manage your subscribed sets\n"
             "• <code>/deals 21348</code> — Show cheapest current offers across all sites\n"
             "• <code>/chart 21348</code> — View set image + daily lowest price chart\n"
             "• <code>/check [set]</code> — Force an immediate scan\n"
             "• /retire — Check retirement dates & countdowns\n"
-            "• /logs — View latest 5-min run logs & scraped URLs stored in DB\n"
+            "• /logs — View latest run logs & scraped URLs stored in DB\n"
             "• /status — View scraper health & NBP FX rates\n"
-            "• <code>/remove 21348</code> — Unsubscribe from a set"
+            "• <code>/remove 21348</code> — Unsubscribe (or <code>/remove 21348 lego.com</code> to remove only 1 site rule)"
         )
         await message.answer(text, parse_mode="HTML", reply_markup=main_menu_keyboard())
 
@@ -152,22 +165,46 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             if not set_number.isdigit():
                 await message.answer("❌ Set number must be digits (e.g. <code>21348</code>).", parse_mode="HTML")
                 return
+
+            target_source: Optional[str] = None
+            price_args = args[1:]
+            if price_args:
+                cand_site = normalize_source_name(price_args[0])
+                if cand_site is not None:
+                    target_source = cand_site
+                    price_args = price_args[1:]
+                elif price_args[0].lower() in ("all", "wszystkie"):
+                    price_args = price_args[1:]
+
             try:
-                p_from = parse_optional_bound(args[1], is_min=True) if len(args) >= 2 else 0.0
-                p_to = parse_optional_bound(args[2], is_min=False) if len(args) >= 3 else None
+                p_from = parse_optional_bound(price_args[0], is_min=True) if len(price_args) >= 1 else 0.0
+                p_to = parse_optional_bound(price_args[1], is_min=False) if len(price_args) >= 2 else None
             except ValueError:
                 await message.answer(
-                    "❌ Invalid price format. Example: <code>/add 21348 - 1500</code> or <code>/add 21348 1100 1500</code>",
+                    "❌ Invalid price format. Examples:\n"
+                    "• <code>/add 21348 - 1500</code>\n"
+                    "• <code>/add 21348 1100 1500</code>\n"
+                    "• <code>/add 21348 lego.com - 1600</code>",
                     parse_mode="HTML",
                 )
                 return
 
-            await _finalize_subscription(message, message.chat.id, set_number, p_from or 0.0, p_to)
+            eff_from = p_from or 0.0
+            if p_to is not None and p_to < eff_from:
+                eff_from, p_to = p_to, eff_from
+            await _finalize_subscription(
+                message,
+                message.chat.id,
+                set_number,
+                eff_from,
+                p_to,
+                target_source=target_source,
+            )
             return
 
         await state.set_state(SubscriptionForm.waiting_for_set_number)
         await message.answer(
-            "🧱 <b>Step 1/3:</b> Send the <b>LEGO Set Number</b> you want to track (e.g. <code>21348</code> or <code>10316</code>):",
+            "🧱 <b>Step 1/4:</b> Send the <b>LEGO Set Number</b> you want to track (e.g. <code>21348</code> or <code>10316</code>):",
             parse_mode="HTML",
         )
 
@@ -178,7 +215,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         await safe_callback_answer(callback)
         await state.set_state(SubscriptionForm.waiting_for_set_number)
         await callback.message.answer(
-            "🧱 <b>Step 1/3:</b> Send the <b>LEGO Set Number</b> you want to track (e.g. <code>21348</code>):",
+            "🧱 <b>Step 1/4:</b> Send the <b>LEGO Set Number</b> you want to track (e.g. <code>21348</code>):",
             parse_mode="HTML",
         )
 
@@ -188,7 +225,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             return
         await safe_callback_answer(callback)
         set_number = (callback.data or "").split(":")[-1]
-        await state.update_data(set_number=set_number)
+        await state.update_data(set_number=set_number, target_source=None)
         await state.set_state(SubscriptionForm.waiting_for_price_from)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -196,10 +233,149 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             ]
         )
         await callback.message.answer(
-            f"✏️ Editing <b>LEGO {html.escape(set_number)}</b>\n\n"
-            f"💰 <b>Step 2/3:</b> Enter <b>Price From (PLN)</b>, or click <b>Skip (0 PLN)</b>:",
+            f"✏️ Editing general (all-sites) range for <b>LEGO {html.escape(set_number)}</b>\n\n"
+            f"💰 Enter <b>Price From (PLN)</b>, or click <b>Skip (0 PLN)</b>:",
             parse_mode="HTML",
             reply_markup=kb,
+        )
+
+    @router.callback_query(F.data.startswith("set:sites:"))
+    async def cb_view_site_ranges(callback: CallbackQuery) -> None:
+        if not callback.message or not _is_authorized(callback.message.chat.id):
+            return
+        await safe_callback_answer(callback)
+        set_number = (callback.data or "").split(":")[-1]
+        await _send_site_ranges_panel(callback.message, callback.message.chat.id, set_number)
+
+    @router.callback_query(F.data.startswith("set:siteedit:"))
+    async def cb_edit_site_range(callback: CallbackQuery, state: FSMContext) -> None:
+        if not callback.message or not _is_authorized(callback.message.chat.id):
+            return
+        parts = (callback.data or "").split(":", 3)
+        if len(parts) < 4:
+            await safe_callback_answer(callback)
+            return
+        set_number = parts[2]
+        source = normalize_source_name(parts[3])
+        if not source:
+            await safe_callback_answer(callback, "Unsupported website")
+            return
+        await safe_callback_answer(callback)
+        await state.update_data(set_number=set_number, target_source=source)
+        await state.set_state(SubscriptionForm.waiting_for_price_from)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⏭ Skip Price From (0 PLN)", callback_data="wiz:skip_from")]
+            ]
+        )
+        site_label = format_source_label(source)
+        await callback.message.answer(
+            f"🌐 Setting price range for <b>LEGO {html.escape(set_number)}</b> on <b>{html.escape(site_label)}</b>\n"
+            f"<i>(Takes priority over general all-sites price range)</i>\n\n"
+            f"💰 Enter <b>Price From (PLN)</b>, or click <b>Skip (0 PLN)</b>:",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+    @router.callback_query(F.data.startswith("set:sitedel:"))
+    async def cb_delete_site_range(callback: CallbackQuery) -> None:
+        if not callback.message or not _is_authorized(callback.message.chat.id):
+            return
+        parts = (callback.data or "").split(":", 3)
+        if len(parts) < 4:
+            await safe_callback_answer(callback)
+            return
+        set_number = parts[2]
+        source = parts[3]
+        removed = await db.remove_site_price_range(callback.message.chat.id, set_number, source)
+        label = format_source_label(source)
+        await safe_callback_answer(
+            callback,
+            f"Removed {label} rule" if removed else "Rule not found",
+        )
+        await _send_site_ranges_panel(callback.message, callback.message.chat.id, set_number)
+
+    @router.callback_query(F.data.startswith("set:cleargen:"))
+    async def cb_clear_general_range(callback: CallbackQuery) -> None:
+        if not callback.message or not _is_authorized(callback.message.chat.id):
+            return
+        set_number = (callback.data or "").split(":")[-1]
+        await db.clear_general_price_range(callback.message.chat.id, set_number)
+        await safe_callback_answer(callback, "Cleared general all-sites range")
+        await _send_site_ranges_panel(callback.message, callback.message.chat.id, set_number)
+
+    @router.message(Command("site"))
+    async def cmd_site(message: Message, command: CommandObject) -> None:
+        if not message.chat or not _is_authorized(message.chat.id):
+            return
+        args = (command.args or "").strip().split()
+        supported_str = ", ".join(f"<code>{s}</code>" for s in MONITORED_SITES)
+        if not args:
+            await message.answer(
+                "🌐 <b>Per-Site Price Range Usage:</b>\n"
+                "• <code>/site 21348</code> — Open per-site price manager\n"
+                "• <code>/site 21348 lego.com - 1600</code> — Set range for LEGO.com (new or existing set)\n"
+                "• <code>/site 21348 olx 900 1300</code> — Set 900–1300 PLN for OLX\n"
+                "• <code>/site 21348 lego.com remove</code> — Remove LEGO.com override\n\n"
+                f"<b>Supported sites:</b> {supported_str}",
+                parse_mode="HTML",
+            )
+            return
+
+        set_number = args[0].strip()
+        if not set_number.isdigit():
+            await message.answer("❌ Set number must be digits (e.g. <code>21348</code>).", parse_mode="HTML")
+            return
+
+        if len(args) == 1:
+            await _send_site_ranges_panel(message, message.chat.id, set_number)
+            return
+
+        canonical = normalize_source_name(args[1])
+        if not canonical:
+            await message.answer(
+                f"❌ Unknown website <code>{html.escape(args[1])}</code>.\n\n"
+                f"<b>Supported sites:</b> {supported_str}",
+                parse_mode="HTML",
+            )
+            return
+
+        if len(args) >= 3 and args[2].lower() in ("remove", "del", "delete", "clear", "rm"):
+            removed = await db.remove_site_price_range(message.chat.id, set_number, canonical)
+            label = format_source_label(canonical)
+            if removed:
+                await message.answer(
+                    f"🗑 Removed <b>{html.escape(label)}</b> price override for <b>LEGO {html.escape(set_number)}</b>.",
+                    parse_mode="HTML",
+                )
+            else:
+                await message.answer(
+                    f"⚠️ No <b>{html.escape(label)}</b> override was set for <b>LEGO {html.escape(set_number)}</b>.",
+                    parse_mode="HTML",
+                )
+            await _send_site_ranges_panel(message, message.chat.id, set_number)
+            return
+
+        try:
+            p_from = parse_optional_bound(args[2], is_min=True) if len(args) >= 3 else 0.0
+            p_to = parse_optional_bound(args[3], is_min=False) if len(args) >= 4 else None
+        except ValueError:
+            await message.answer(
+                "❌ Invalid price format. Example: <code>/site 21348 lego.com - 1600</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        eff_from = p_from or 0.0
+        if p_to is not None and p_to < eff_from:
+            eff_from, p_to = p_to, eff_from
+        await _finalize_subscription(
+            message,
+            message.chat.id,
+            set_number,
+            eff_from,
+            p_to,
+            target_source=canonical,
         )
 
     @router.message(SubscriptionForm.waiting_for_set_number)
@@ -209,15 +385,43 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             await message.answer("❌ Please enter a numeric LEGO set number (e.g. <code>21348</code>):", parse_mode="HTML")
             return
         await state.update_data(set_number=raw)
+        await state.set_state(SubscriptionForm.waiting_for_site_scope)
+        await message.answer(
+            f"✅ Set <b>LEGO {html.escape(raw)}</b> selected.\n\n"
+            f"🌐 <b>Step 2/4:</b> Apply this price range to <b>All Sites</b> or a <b>specific website</b>?\n"
+            f"<i>(Per-site rules always take priority over the general all-sites price range.)</i>",
+            parse_mode="HTML",
+            reply_markup=site_scope_picker_keyboard(prefix="wiz:scope:", include_all_sites=True),
+        )
+
+    @router.callback_query(F.data.startswith("wiz:scope:"))
+    async def cb_select_site_scope(callback: CallbackQuery, state: FSMContext) -> None:
+        if not callback.message or not _is_authorized(callback.message.chat.id):
+            return
+        scope_val = (callback.data or "").split(":", 2)[-1]
+        data = await state.get_data()
+        set_number = data.get("set_number", "")
+        if scope_val == "all":
+            target_source: Optional[str] = None
+            scope_label = "All Sites (General)"
+        else:
+            target_source = normalize_source_name(scope_val)
+            if not target_source:
+                await safe_callback_answer(callback, "Unsupported website")
+                return
+            scope_label = format_source_label(target_source)
+
+        await safe_callback_answer(callback, f"Selected: {scope_label}")
+        await state.update_data(target_source=target_source)
         await state.set_state(SubscriptionForm.waiting_for_price_from)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="⏭ Skip Price From (0 PLN)", callback_data="wiz:skip_from")]
             ]
         )
-        await message.answer(
-            f"✅ Set <b>LEGO {html.escape(raw)}</b> selected.\n\n"
-            f"💰 <b>Step 2/3:</b> Enter minimum price <b>Price From (PLN)</b>, or press <b>Skip (0 PLN)</b>:",
+        await callback.message.answer(
+            f"🎯 Target for <b>LEGO {html.escape(str(set_number))}</b>: <b>{html.escape(scope_label)}</b>\n\n"
+            f"💰 <b>Step 3/4:</b> Enter minimum price <b>Price From (PLN)</b>, or press <b>Skip (0 PLN)</b>:",
             parse_mode="HTML",
             reply_markup=kb,
         )
@@ -235,7 +439,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             ]
         )
         await callback.message.answer(
-            "💰 <b>Step 3/3:</b> Enter maximum price <b>Price To (PLN)</b> (e.g. <code>1500</code>), "
+            "💰 <b>Step 4/4:</b> Enter maximum price <b>Price To (PLN)</b> (e.g. <code>1500</code>), "
             "or press <b>Skip (∞ Infinity)</b>:",
             parse_mode="HTML",
             reply_markup=kb,
@@ -258,7 +462,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         )
         await message.answer(
             f"✅ Price From: <b>{p_from:.0f} PLN</b>.\n\n"
-            f"💰 <b>Step 3/3:</b> Enter maximum price <b>Price To (PLN)</b>, or press <b>Skip (∞ Infinity)</b>:",
+            f"💰 <b>Step 4/4:</b> Enter maximum price <b>Price To (PLN)</b>, or press <b>Skip (∞ Infinity)</b>:",
             parse_mode="HTML",
             reply_markup=kb,
         )
@@ -272,7 +476,15 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         await state.clear()
         set_number = data.get("set_number", "")
         p_from = float(data.get("price_from", 0.0) or 0.0)
-        await _finalize_subscription(callback.message, callback.message.chat.id, set_number, p_from, None)
+        target_source = data.get("target_source")
+        await _finalize_subscription(
+            callback.message,
+            callback.message.chat.id,
+            set_number,
+            p_from,
+            None,
+            target_source=target_source,
+        )
 
     @router.message(SubscriptionForm.waiting_for_price_to)
     async def process_price_to(message: Message, state: FSMContext) -> None:
@@ -286,9 +498,54 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         await state.clear()
         set_number = data.get("set_number", "")
         p_from = float(data.get("price_from", 0.0) or 0.0)
+        target_source = data.get("target_source")
         if p_to is not None and p_to < p_from:
             p_from, p_to = p_to, p_from
-        await _finalize_subscription(message, message.chat.id, set_number, p_from, p_to)
+        await _finalize_subscription(
+            message,
+            message.chat.id,
+            set_number,
+            p_from,
+            p_to,
+            target_source=target_source,
+        )
+
+    def _format_subscription_ranges_block(sub: Subscription) -> str:
+        general_str = (
+            f"<b>{html.escape(sub.formatted_range)}</b>"
+            if sub.has_general_range
+            else "<i>Not set (site-specific rules only)</i>"
+        )
+        lines = [f"🎯 <b>General Price Range (All Sites):</b> {general_str}"]
+        site_lines = sub.formatted_site_ranges_lines()
+        if site_lines:
+            lines.append("🌐 <b>Per-Site Overrides (priority):</b>")
+            lines.extend(html.escape(ln) for ln in site_lines)
+        return "\n".join(lines)
+
+    async def _send_site_ranges_panel(msg: Message, chat_id: int, set_number: str) -> None:
+        sub = await db.get_subscription(chat_id, set_number)
+        if not sub:
+            await msg.answer(
+                f"🌐 <b>Per-Site Price Setup for LEGO {html.escape(set_number)}</b>\n"
+                f"This set isn't in your subscriptions yet. Pick a website below to track it only on that site "
+                f"(or use <code>/site {html.escape(set_number)} lego.com - 1600</code>):",
+                parse_mode="HTML",
+                reply_markup=site_scope_picker_keyboard(
+                    prefix=f"set:siteedit:{set_number}:",
+                    include_all_sites=False,
+                    back_callback="menu:list",
+                ),
+            )
+            return
+
+        await msg.answer(
+            f"🌐 <b>Per-Site Price Rules — LEGO {html.escape(sub.set_number)}</b>\n"
+            f"<i>Per-site rules always take priority over the general all-sites price range.</i>\n\n"
+            f"{_format_subscription_ranges_block(sub)}",
+            parse_mode="HTML",
+            reply_markup=set_site_ranges_keyboard(sub),
+        )
 
     async def _finalize_subscription(
         msg: Message,
@@ -296,20 +553,40 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         set_number: str,
         price_from: float,
         price_to: Optional[float],
+        target_source: Optional[str] = None,
     ) -> None:
-        sub = await db.upsert_subscription(
-            chat_id=chat_id,
-            set_number=set_number,
-            price_from=price_from,
-            price_to=price_to,
-        )
+        existing_before = await db.get_subscription(chat_id, set_number)
+        if target_source:
+            sub = await db.upsert_site_price_range(
+                chat_id=chat_id,
+                set_number=set_number,
+                source=target_source,
+                price_from=price_from,
+                price_to=price_to,
+            )
+            sr = sub.site_ranges.get(target_source)
+            saved_scope = (
+                f"{format_source_label(target_source)}: {sr.formatted_range}"
+                if sr
+                else format_source_label(target_source)
+            )
+        else:
+            sub = await db.upsert_subscription(
+                chat_id=chat_id,
+                set_number=set_number,
+                price_from=price_from,
+                price_to=price_to,
+            )
+            saved_scope = f"All Sites (General): {sub.formatted_range}"
+
         status_msg = await msg.answer(
-            f"⏳ Subscribed to <b>LEGO {html.escape(set_number)}</b> "
-            f"(Range: <b>{html.escape(sub.formatted_range)}</b>).\n"
+            f"⏳ Saved <b>LEGO {html.escape(set_number)}</b> (<b>{html.escape(saved_scope)}</b>).\n"
             f"Fetching LEGO.pl MSRP, retirement date, and historical prices...",
             parse_mode="HTML",
         )
-        meta = await monitor.enrich_set_on_subscribe(set_number)
+        meta = None
+        if not existing_before or not existing_before.set_name or not existing_before.msrp_pln:
+            meta = await monitor.enrich_set_on_subscribe(set_number)
         updated_sub = await db.get_subscription(chat_id, set_number) or sub
         stats = await db.get_price_stats(set_number)
 
@@ -323,12 +600,12 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
         await status_msg.edit_text(
             f"✅ <b>Subscription Active: LEGO {html.escape(set_number)}</b>\n"
             f"🧱 <b>Name:</b> {html.escape(updated_sub.set_name or (meta.name if meta else 'LEGO Set'))}\n"
-            f"🎯 <b>Your Price Range:</b> <b>{html.escape(updated_sub.formatted_range)}</b>\n"
+            f"{_format_subscription_ranges_block(updated_sub)}\n"
             f"🏷 <b>LEGO.pl MSRP:</b> {msrp_str}\n"
             f"📉 <b>Lowest (30d):</b> {low30_str}\n"
             f"🏆 <b>Lowest (All-Time):</b> {lowall_str}\n"
             f"⏳ <b>Retirement Status:</b> {html.escape(ret_str)}\n\n"
-            f"<i>First scan will perform a deep multi-page scan across all 13 sites, and then check every 5 minutes for new offers & price drops!</i>",
+            f"<i>Per-site rules always override the general all-sites price range.</i>",
             parse_mode="HTML",
             reply_markup=set_actions_keyboard(set_number),
         )
@@ -377,7 +654,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
 
         card_text = (
             f"🧱 <b>LEGO {html.escape(sub.set_number)} — {html.escape(sub.set_name or 'LEGO Set')}</b>\n"
-            f"🎯 <b>Target Price Range:</b> <b>{html.escape(sub.formatted_range)}</b>\n"
+            f"{_format_subscription_ranges_block(sub)}\n"
             f"🏷 <b>LEGO.pl Catalog Price:</b> {msrp_txt}\n"
             f"📉 <b>Lowest (Last 30 Days):</b> {low30_txt}\n"
             f"🏆 <b>Lowest (All Time):</b> {lowall_txt}\n"
@@ -425,10 +702,38 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
     async def cmd_remove(message: Message, command: CommandObject) -> None:
         if not message.chat or not _is_authorized(message.chat.id):
             return
-        set_number = (command.args or "").strip()
-        if not set_number:
-            await message.answer("Usage: <code>/remove 21348</code>", parse_mode="HTML")
+        args = (command.args or "").strip().split()
+        if not args:
+            await message.answer(
+                "Usage: <code>/remove 21348</code> or <code>/remove 21348 lego.com</code>",
+                parse_mode="HTML",
+            )
             return
+        set_number = args[0].strip()
+        if len(args) >= 2:
+            canonical = normalize_source_name(args[1])
+            if not canonical:
+                await message.answer(
+                    f"❌ Unknown website <code>{html.escape(args[1])}</code>.",
+                    parse_mode="HTML",
+                )
+                return
+            removed_site = await db.remove_site_price_range(message.chat.id, set_number, canonical)
+            label = format_source_label(canonical)
+            if removed_site:
+                await message.answer(
+                    f"🗑 Removed <b>{html.escape(label)}</b> price override for <b>LEGO {html.escape(set_number)}</b>.",
+                    parse_mode="HTML",
+                    reply_markup=set_actions_keyboard(set_number),
+                )
+            else:
+                await message.answer(
+                    f"⚠️ No <b>{html.escape(label)}</b> override was set for <b>LEGO {html.escape(set_number)}</b>.",
+                    parse_mode="HTML",
+                    reply_markup=main_menu_keyboard(),
+                )
+            return
+
         removed = await db.remove_subscription(message.chat.id, set_number)
         if removed:
             await message.answer(
@@ -503,7 +808,7 @@ def build_dispatcher(db: Database, monitor: LegoMonitorService) -> Dispatcher:
             f"📉 <b>Lowest (Last 30 Days):</b> {f'{stats.lowest_30d_pln:.2f} PLN ({low30_src})' if stats.lowest_30d_pln else 'N/A'}\n"
             f"🏆 <b>Lowest (All Time):</b> {f'{stats.lowest_all_time_pln:.2f} PLN ({lowall_src})' if stats.lowest_all_time_pln else 'N/A'}\n"
             f"⏳ <b>Retirement Status:</b> {html.escape(ret_str)}\n"
-            f"🎯 <b>Your Range:</b> {html.escape(sub.formatted_range)}"
+            f"{_format_subscription_ranges_block(sub)}"
         )
         await msg.answer_photo(
             photo=photo,

@@ -11,8 +11,10 @@ from bot.models import (
     PriceStats,
     ScraperSiteReport,
     SetMetadata,
+    SitePriceRange,
     Subscription,
     is_unique_listing_url,
+    normalize_source_name,
 )
 
 
@@ -43,18 +45,37 @@ class Database:
                     retirement_date TEXT NULL,
                     retirement_source TEXT NULL,
                     initial_scan_done INTEGER NOT NULL DEFAULT 0,
+                    has_general_range INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL DEFAULT (datetime('now')),
                     UNIQUE(chat_id, set_number)
                 );
                 """
             )
-            # Ensure initial_scan_done exists on older DBs
-            try:
-                await db.execute(
-                    "ALTER TABLE subscriptions ADD COLUMN initial_scan_done INTEGER NOT NULL DEFAULT 0;"
-                )
-            except Exception:
-                pass
+            # Ensure initial_scan_done & has_general_range exist on older DBs
+            for col_sql in (
+                "ALTER TABLE subscriptions ADD COLUMN initial_scan_done INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE subscriptions ADD COLUMN has_general_range INTEGER NOT NULL DEFAULT 1;",
+            ):
+                try:
+                    await db.execute(col_sql)
+                except Exception:
+                    pass
+
+            # 1b. Per-website price range overrides (take priority over general range)
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS subscription_site_ranges (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    set_number TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    price_from REAL NOT NULL DEFAULT 0.0,
+                    price_to REAL NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    UNIQUE(chat_id, set_number, source)
+                );
+                """
+            )
 
             # 2. All price observations (stores ALL prices even outside user price range)
             await db.execute(
@@ -332,12 +353,13 @@ class Database:
             await db.execute(
                 """
                 INSERT INTO subscriptions (
-                    chat_id, set_number, price_from, price_to, set_name, msrp_pln, image_url
+                    chat_id, set_number, price_from, price_to, set_name, msrp_pln, image_url, has_general_range
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT(chat_id, set_number) DO UPDATE SET
                     price_from = excluded.price_from,
                     price_to = excluded.price_to,
+                    has_general_range = 1,
                     set_name = COALESCE(excluded.set_name, subscriptions.set_name),
                     msrp_pln = COALESCE(excluded.msrp_pln, subscriptions.msrp_pln),
                     image_url = COALESCE(excluded.image_url, subscriptions.image_url);
@@ -401,42 +423,160 @@ class Database:
                 )
             await db.commit()
 
+    async def upsert_site_price_range(
+        self,
+        chat_id: int,
+        set_number: str,
+        source: str,
+        price_from: Optional[float] = 0.0,
+        price_to: Optional[float] = None,
+    ) -> Subscription:
+        """
+        Add or update a per-website price range override for `(chat_id, set_number, source)`.
+        If the set is not yet in `subscriptions`, creates a site-only subscription
+        (`has_general_range = 0`) so only matching sites trigger notifications.
+        If the set already has a general all-sites price range, preserves it untouched
+        while giving this per-site rule priority for `source`.
+        """
+        set_number = str(set_number).strip()
+        canonical = normalize_source_name(source)
+        if not canonical:
+            raise ValueError(f"Unsupported website source: {source}")
+        p_from = float(price_from) if price_from is not None else 0.0
+        p_to = float(price_to) if price_to is not None else None
+
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO subscriptions (
+                    chat_id, set_number, price_from, price_to, has_general_range
+                ) VALUES (?, ?, 0.0, NULL, 0);
+                """,
+                (chat_id, set_number),
+            )
+            await db.execute(
+                """
+                INSERT INTO subscription_site_ranges (
+                    chat_id, set_number, source, price_from, price_to
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, set_number, source) DO UPDATE SET
+                    price_from = excluded.price_from,
+                    price_to = excluded.price_to;
+                """,
+                (chat_id, set_number, canonical, p_from, p_to),
+            )
+            await db.commit()
+        return await self.get_subscription(chat_id, set_number)  # type: ignore
+
+    async def remove_site_price_range(
+        self,
+        chat_id: int,
+        set_number: str,
+        source: str,
+    ) -> bool:
+        canonical = normalize_source_name(source) or source.strip().lower()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                DELETE FROM subscription_site_ranges
+                WHERE chat_id = ? AND set_number = ? AND source = ?;
+                """,
+                (chat_id, str(set_number).strip(), canonical),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def clear_general_price_range(self, chat_id: int, set_number: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE subscriptions
+                SET has_general_range = 0, price_from = 0.0, price_to = NULL
+                WHERE chat_id = ? AND set_number = ?;
+                """,
+                (chat_id, str(set_number).strip()),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
     async def get_subscription(self, chat_id: int, set_number: str) -> Optional[Subscription]:
+        set_num = str(set_number).strip()
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 "SELECT * FROM subscriptions WHERE chat_id = ? AND set_number = ?",
-                (chat_id, str(set_number).strip()),
+                (chat_id, set_num),
             ) as cursor:
                 row = await cursor.fetchone()
                 if not row:
                     return None
-                return self._row_to_sub(row)
+            async with db.execute(
+                "SELECT source, price_from, price_to FROM subscription_site_ranges WHERE chat_id = ? AND set_number = ?",
+                (chat_id, set_num),
+            ) as sr_cursor:
+                sr_rows = await sr_cursor.fetchall()
+            site_ranges = {
+                str(sr["source"]): SitePriceRange(
+                    source=str(sr["source"]),
+                    price_from=float(sr["price_from"] or 0.0),
+                    price_to=sr["price_to"],
+                )
+                for sr in sr_rows
+            }
+            return self._row_to_sub(row, site_ranges=site_ranges)
 
     async def list_subscriptions(self, chat_id: Optional[int] = None) -> list[Subscription]:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             if chat_id is not None:
                 query = "SELECT * FROM subscriptions WHERE chat_id = ? ORDER BY set_number ASC"
+                sr_query = "SELECT chat_id, set_number, source, price_from, price_to FROM subscription_site_ranges WHERE chat_id = ?"
                 params = (chat_id,)
             else:
                 query = "SELECT * FROM subscriptions ORDER BY set_number ASC"
+                sr_query = "SELECT chat_id, set_number, source, price_from, price_to FROM subscription_site_ranges"
                 params = ()
             async with db.execute(query, params) as cursor:
                 rows = await cursor.fetchall()
-                return [self._row_to_sub(r) for r in rows]
+            async with db.execute(sr_query, params) as sr_cursor:
+                sr_rows = await sr_cursor.fetchall()
+
+            sr_map: dict[tuple[int, str], dict[str, SitePriceRange]] = {}
+            for sr in sr_rows:
+                key = (int(sr["chat_id"]), str(sr["set_number"]))
+                src = str(sr["source"])
+                sr_map.setdefault(key, {})[src] = SitePriceRange(
+                    source=src,
+                    price_from=float(sr["price_from"] or 0.0),
+                    price_to=sr["price_to"],
+                )
+            return [
+                self._row_to_sub(
+                    r,
+                    site_ranges=sr_map.get((int(r["chat_id"]), str(r["set_number"])), {}),
+                )
+                for r in rows
+            ]
 
     async def remove_subscription(self, chat_id: int, set_number: str) -> bool:
+        set_num = str(set_number).strip()
         async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "DELETE FROM subscription_site_ranges WHERE chat_id = ? AND set_number = ?",
+                (chat_id, set_num),
+            )
             cursor = await db.execute(
                 "DELETE FROM subscriptions WHERE chat_id = ? AND set_number = ?",
-                (chat_id, str(set_number).strip()),
+                (chat_id, set_num),
             )
             await db.commit()
             return cursor.rowcount > 0
 
     @staticmethod
-    def _row_to_sub(row: aiosqlite.Row) -> Subscription:
+    def _row_to_sub(
+        row: aiosqlite.Row,
+        site_ranges: Optional[dict[str, SitePriceRange]] = None,
+    ) -> Subscription:
         keys = row.keys()
         return Subscription(
             id=row["id"],
@@ -451,6 +591,8 @@ class Database:
             retirement_source=row["retirement_source"],
             initial_scan_done=bool(row["initial_scan_done"]) if "initial_scan_done" in keys else False,
             created_at=row["created_at"],
+            has_general_range=bool(row["has_general_range"]) if "has_general_range" in keys else True,
+            site_ranges=dict(site_ranges) if site_ranges else {},
         )
 
     # -------------------------------------------------------------------------
@@ -480,7 +622,7 @@ class Database:
 
             for offer in offers:
                 in_range = any(
-                    sub.matches_price(offer.total_price_pln)
+                    sub.matches_price(offer.total_price_pln, source=offer.source)
                     for sub in subscriptions_for_set
                 )
 

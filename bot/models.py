@@ -86,6 +86,73 @@ SOURCE_DISPLAY_LABELS: dict[str, str] = {
     "mediaexpert.pl": "MediaExpert",
 }
 
+MONITORED_SITES: tuple[str, ...] = (
+    "lego.com",
+    "olx.pl",
+    "vinted.pl",
+    "allegro.pl",
+    "allegrolokalnie.pl",
+    "promoklocki.pl",
+    "zklockow.pl",
+    "ceneo.pl",
+    "brickmerge.de",
+    "smyk.com",
+    "empik.com",
+    "mediaexpert.pl",
+)
+
+SOURCE_ALIASES: dict[str, str] = {
+    "lego": "lego.com",
+    "lego.com": "lego.com",
+    "lego.pl": "lego.com",
+    "olx": "olx.pl",
+    "olx.pl": "olx.pl",
+    "vinted": "vinted.pl",
+    "vinted.pl": "vinted.pl",
+    "allegro": "allegro.pl",
+    "allegro.pl": "allegro.pl",
+    "allegrolokalnie": "allegrolokalnie.pl",
+    "allegrolokalnie.pl": "allegrolokalnie.pl",
+    "lokalnie": "allegrolokalnie.pl",
+    "allegro_lokalnie": "allegrolokalnie.pl",
+    "allegro-lokalnie": "allegrolokalnie.pl",
+    "promoklocki": "promoklocki.pl",
+    "promoklocki.pl": "promoklocki.pl",
+    "zklockow": "zklockow.pl",
+    "zklockow.pl": "zklockow.pl",
+    "klocki": "zklockow.pl",
+    "klocki.app": "zklockow.pl",
+    "ceneo": "ceneo.pl",
+    "ceneo.pl": "ceneo.pl",
+    "brickmerge": "brickmerge.de",
+    "brickmerge.de": "brickmerge.de",
+    "smyk": "smyk.com",
+    "smyk.com": "smyk.com",
+    "empik": "empik.com",
+    "empik.com": "empik.com",
+    "mediaexpert": "mediaexpert.pl",
+    "mediaexpert.pl": "mediaexpert.pl",
+    "me": "mediaexpert.pl",
+    "ebay": "ebay.pl",
+    "ebay.pl": "ebay.pl",
+    "bricklink": "bricklink.com",
+    "bricklink.com": "bricklink.com",
+}
+
+
+def normalize_source_name(raw: Optional[str]) -> Optional[str]:
+    """Normalize a user-provided site name or URL to a canonical source domain, or None if unknown."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("http://", "https://")):
+        cleaned = urlsplit(cleaned).netloc.lower()
+    else:
+        cleaned = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    return SOURCE_ALIASES.get(cleaned)
+
 
 def format_source_label(source: Optional[str]) -> str:
     """
@@ -415,24 +482,14 @@ class ScraperSiteReport:
 
 
 @dataclass
-class Subscription:
-    """User's subscription to a LEGO set with custom [price_from, price_to] range."""
+class SitePriceRange:
+    """Per-website target price range override for a LEGO set subscription."""
 
-    id: Optional[int]
-    chat_id: int
-    set_number: str
-    price_from: float = 0.0  # Default 0.0 if skipped
-    price_to: Optional[float] = None  # None means infinity (∞) if skipped
-    set_name: Optional[str] = None
-    msrp_pln: Optional[float] = None
-    image_url: Optional[str] = None
-    retirement_date: Optional[str] = None  # YYYY-MM-DD
-    retirement_source: Optional[str] = None
-    initial_scan_done: bool = False
-    created_at: Optional[str] = None
+    source: str
+    price_from: float = 0.0
+    price_to: Optional[float] = None
 
-    def matches_price(self, total_price_pln: float) -> bool:
-        """Check if a total price (with delivery) falls within [price_from, price_to]."""
+    def matches(self, total_price_pln: float) -> bool:
         if total_price_pln < self.price_from:
             return False
         if self.price_to is not None and total_price_pln > self.price_to:
@@ -451,6 +508,116 @@ class Subscription:
         if self.price_to is not None:
             return f"{low} – {self.price_to:.0f} PLN"
         return f"{low} – ∞ PLN"
+
+
+@dataclass
+class Subscription:
+    """User's subscription to a LEGO set with optional general and per-site [price_from, price_to] ranges."""
+
+    id: Optional[int]
+    chat_id: int
+    set_number: str
+    price_from: float = 0.0  # Default 0.0 if skipped
+    price_to: Optional[float] = None  # None means infinity (∞) if skipped
+    set_name: Optional[str] = None
+    msrp_pln: Optional[float] = None
+    image_url: Optional[str] = None
+    retirement_date: Optional[str] = None  # YYYY-MM-DD
+    retirement_source: Optional[str] = None
+    initial_scan_done: bool = False
+    created_at: Optional[str] = None
+    has_general_range: bool = True
+    site_ranges: dict[str, SitePriceRange] = field(default_factory=dict)
+
+    def effective_range_for_source(
+        self, source: Optional[str] = None
+    ) -> Optional[tuple[float, Optional[float]]]:
+        """
+        Return `(price_from, price_to)` for `source`, giving strict priority to any
+        per-site override before falling back to the general all-sites range.
+        Returns None if no rule covers `source`.
+        """
+        if source:
+            norm = normalize_source_name(source) or source.strip().lower()
+            if norm in self.site_ranges:
+                sr = self.site_ranges[norm]
+                return sr.price_from, sr.price_to
+        if self.has_general_range:
+            return self.price_from, self.price_to
+        return None
+
+    def matches_price(
+        self,
+        total_price_pln: float,
+        source: Optional[str] = None,
+    ) -> bool:
+        """Check if a total price (with delivery) falls within the effective range for `source`."""
+        rng = self.effective_range_for_source(source)
+        if rng is None:
+            return False
+        low, high = rng
+        if total_price_pln < low:
+            return False
+        if high is not None and total_price_pln > high:
+            return False
+        return True
+
+    @property
+    def formatted_range(self) -> str:
+        if self.has_general_range:
+            low = f"{self.price_from:.0f} PLN" if self.price_from > 0 else "0 PLN"
+            high = f"{self.price_to:.0f} PLN" if self.price_to is not None else "∞"
+            return f"{low} – {high}"
+        if len(self.site_ranges) == 1:
+            sr = next(iter(self.site_ranges.values()))
+            return f"{format_source_label(sr.source)}: {sr.formatted_range}"
+        if self.site_ranges:
+            return f"Site-specific only ({len(self.site_ranges)} sites)"
+        return "No active range"
+
+    @property
+    def formatted_compact_range(self) -> str:
+        if self.has_general_range:
+            low = f"{self.price_from:.0f}" if self.price_from > 0 else "0"
+            base = (
+                f"{low} – {self.price_to:.0f} PLN"
+                if self.price_to is not None
+                else f"{low} – ∞ PLN"
+            )
+            if self.site_ranges:
+                n = len(self.site_ranges)
+                return f"{base} (+{n} site{'s' if n != 1 else ''})"
+            return base
+        if len(self.site_ranges) == 1:
+            sr = next(iter(self.site_ranges.values()))
+            return f"{format_source_label(sr.source)}: {sr.formatted_compact_range}"
+        if self.site_ranges:
+            return f"{len(self.site_ranges)} site rules"
+        return "No active range"
+
+    def formatted_range_for_source(self, source: Optional[str] = None) -> str:
+        """Format the effective range for a specific offer source (showing override tag when active)."""
+        if source:
+            norm = normalize_source_name(source) or source.strip().lower()
+            if norm in self.site_ranges:
+                sr = self.site_ranges[norm]
+                return f"{sr.formatted_range} ({format_source_label(sr.source)})"
+        if self.has_general_range:
+            low = f"{self.price_from:.0f} PLN" if self.price_from > 0 else "0 PLN"
+            high = f"{self.price_to:.0f} PLN" if self.price_to is not None else "∞"
+            return f"{low} – {high}"
+        return "No active range"
+
+    def formatted_site_ranges_lines(self) -> list[str]:
+        """Return sorted human-readable lines for all per-site range overrides."""
+        ordered = sorted(
+            self.site_ranges.values(),
+            key=lambda sr: format_source_label(sr.source).lower(),
+        )
+        return [
+            f"• {format_source_label(sr.source)}: {sr.formatted_range}"
+            for sr in ordered
+        ]
 
 
 @dataclass

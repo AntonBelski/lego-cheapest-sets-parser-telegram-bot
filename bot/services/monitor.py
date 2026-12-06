@@ -788,7 +788,7 @@ class LegoMonitorService:
         matching = [
             o
             for o in all_offers
-            if sub.matches_price(o.total_price_pln) and is_valid_offer_url(o.url)
+            if sub.matches_price(o.total_price_pln, source=o.source) and is_valid_offer_url(o.url)
         ]
         if not matching:
             return
@@ -992,7 +992,7 @@ class LegoMonitorService:
             [
                 store_link,
                 "",
-                f"Your Price Range: <b>{html.escape(sub.formatted_range)}</b>",
+                f"Your Price Range: <b>{html.escape(sub.formatted_range_for_source(best.source))}</b>",
                 f"Retirement Status: {html.escape(ret_line)}",
             ]
         )

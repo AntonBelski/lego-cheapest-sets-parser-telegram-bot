@@ -39,13 +39,46 @@ async def seed_default_subscriptions(db: Database, monitor: LegoMonitorService) 
     }
     for entry in settings.default_subscriptions.split(","):
         parts = [p.strip() for p in entry.strip().split(":")]
-        if not parts or not parts[0].isdigit():
+        if not parts:
             continue
-        set_num = parts[0]
-        if set_num in existing:
+        raw_head = parts[0]
+        target_site: Optional[str] = None
+        if "@" in raw_head:
+            set_num, raw_site = [x.strip() for x in raw_head.split("@", 1)]
+            target_site = raw_site
+        else:
+            set_num = raw_head
+        if not set_num.isdigit():
             continue
         p_from = parse_optional_bound(parts[1], is_min=True) if len(parts) >= 2 else 0.0
         p_to = parse_optional_bound(parts[2], is_min=False) if len(parts) >= 3 else None
+
+        if target_site:
+            try:
+                await db.upsert_site_price_range(
+                    chat_id=settings.telegram_chat_id,
+                    set_number=set_num,
+                    source=target_site,
+                    price_from=p_from or 0.0,
+                    price_to=p_to,
+                )
+            except ValueError as exc:
+                logger.warning("Skipping invalid DEFAULT_SUBSCRIPTIONS site entry %r: %s", entry, exc)
+                continue
+            if set_num not in existing:
+                await monitor.enrich_set_on_subscribe(set_num)
+                existing.add(set_num)
+            logger.info(
+                "Seeded default per-site subscription for LEGO %s @ %s (%s - %s)",
+                set_num,
+                target_site,
+                p_from,
+                p_to,
+            )
+            continue
+
+        if set_num in existing:
+            continue
         await db.upsert_subscription(
             chat_id=settings.telegram_chat_id,
             set_number=set_num,
@@ -53,6 +86,7 @@ async def seed_default_subscriptions(db: Database, monitor: LegoMonitorService) 
             price_to=p_to,
         )
         await monitor.enrich_set_on_subscribe(set_num)
+        existing.add(set_num)
         logger.info("Seeded default subscription for LEGO %s (%s - %s)", set_num, p_from, p_to)
 
 

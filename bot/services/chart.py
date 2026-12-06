@@ -175,7 +175,7 @@ async def render_deal_card_with_chart(
         )
 
     # Draw User Target Price ceiling if set
-    if subscription.price_to is not None and subscription.price_to > 0:
+    if subscription.has_general_range and subscription.price_to is not None and subscription.price_to > 0:
         ax.axhline(
             subscription.price_to,
             color="#22c55e",
@@ -186,6 +186,19 @@ async def render_deal_card_with_chart(
         )
         low_bound = subscription.price_from if subscription.price_from > 0 else 0
         ax.axhspan(low_bound, subscription.price_to, color="#22c55e", alpha=0.07)
+    elif not subscription.has_general_range and len(subscription.site_ranges) == 1:
+        sr = next(iter(subscription.site_ranges.values()))
+        if sr.price_to is not None and sr.price_to > 0:
+            ax.axhline(
+                sr.price_to,
+                color="#22c55e",
+                linestyle=":",
+                linewidth=1.6,
+                alpha=0.9,
+                label=f"Target Max ({sr.source}): {sr.price_to:.0f} PLN",
+            )
+            low_bound = sr.price_from if sr.price_from > 0 else 0
+            ax.axhspan(low_bound, sr.price_to, color="#22c55e", alpha=0.07)
 
     # Draw All-time low line if available
     if stats.lowest_all_time_pln:

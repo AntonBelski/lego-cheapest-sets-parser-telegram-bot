@@ -1596,3 +1596,194 @@ def test_classify_condition_relies_only_on_website_status() -> None:
         1549.99,
     )
     assert o_used is None
+
+
+@pytest.mark.asyncio
+async def test_per_site_price_range_priority_and_site_only_subscription(
+    tmp_path: Path,
+) -> None:
+    from bot.models import normalize_source_name
+
+    assert normalize_source_name("lego") == "lego.com"
+    assert normalize_source_name("https://www.lego.com/pl-pl/product/21348") == "lego.com"
+    assert normalize_source_name("olx") == "olx.pl"
+    assert normalize_source_name("lokalnie") == "allegrolokalnie.pl"
+    assert normalize_source_name("me") == "mediaexpert.pl"
+    assert normalize_source_name("unknown_shop") is None
+
+    db = Database(tmp_path / "per_site_ranges.db")
+    await db.init()
+
+    # 1) Existing set with general all-sites range 1000..1500 + per-site overrides
+    await db.upsert_subscription(chat_id=101, set_number="21348", price_from=1000.0, price_to=1500.0)
+    await db.upsert_site_price_range(chat_id=101, set_number="21348", source="lego", price_from=0.0, price_to=1600.0)
+    sub = await db.upsert_site_price_range(chat_id=101, set_number="21348", source="olx.pl", price_from=0.0, price_to=1200.0)
+
+    assert sub.has_general_range is True
+    assert sub.matches_price(1549.99, source="lego.com") is True   # per-site 0..1600 overrides general 1500
+    assert sub.matches_price(1350.00, source="olx.pl") is False    # per-site 0..1200 overrides general 1500
+    assert sub.matches_price(1150.00, source="olx.pl") is True
+    assert sub.matches_price(1400.00, source="vinted.pl") is True  # falls back to general 1000..1500
+    assert sub.matches_price(1550.00, source="vinted.pl") is False
+    assert sub.formatted_compact_range == "1000 – 1500 PLN (+2 sites)"
+
+    # Updating general range preserves existing per-site overrides
+    sub_updated = await db.upsert_subscription(chat_id=101, set_number="21348", price_from=1000.0, price_to=1450.0)
+    assert len(sub_updated.site_ranges) == 2
+    assert sub_updated.matches_price(1549.99, source="lego.com") is True
+    assert sub_updated.matches_price(1350.00, source="olx.pl") is False
+
+    # Removing olx.pl override restores fallback to general 1000..1450
+    assert await db.remove_site_price_range(chat_id=101, set_number="21348", source="olx") is True
+    sub_after_del = await db.get_subscription(chat_id=101, set_number="21348")
+    assert sub_after_del is not None
+    assert sub_after_del.matches_price(1350.00, source="olx.pl") is True
+
+    # 2) Brand-new set NOT added yet, added ONLY for lego.com
+    site_only = await db.upsert_site_price_range(
+        chat_id=101, set_number="10335", source="lego.com", price_from=0.0, price_to=1300.0
+    )
+    assert site_only.has_general_range is False
+    assert site_only.matches_price(1250.0, source="lego.com") is True
+    assert site_only.matches_price(1400.0, source="lego.com") is False
+    assert site_only.matches_price(900.0, source="olx.pl") is False  # no general range!
+    assert site_only.formatted_range == "LEGO.com: 0 PLN – 1300 PLN"
+
+    # Adding a general range later covers other sites while keeping lego.com override priority
+    both = await db.upsert_subscription(chat_id=101, set_number="10335", price_from=0.0, price_to=1100.0)
+    assert both.has_general_range is True
+    assert both.matches_price(900.0, source="olx.pl") is True
+    assert both.matches_price(1250.0, source="olx.pl") is False
+    assert both.matches_price(1250.0, source="lego.com") is True
+
+    # Removing subscription deletes both general and per-site rules
+    assert await db.remove_subscription(chat_id=101, set_number="10335") is True
+    assert await db.get_subscription(chat_id=101, set_number="10335") is None
+
+
+@pytest.mark.asyncio
+async def test_monitor_notifications_respect_per_site_priority_and_caption(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import bot.services.monitor as monitor_mod
+    from bot.models import PriceStats
+
+    db = Database(tmp_path / "per_site_notify.db")
+    await db.init()
+
+    # Chat 1: general 0..1300, lego.com 0..1600, olx.pl 0..1100
+    await db.upsert_subscription(chat_id=1, set_number="21348", price_from=0.0, price_to=1300.0, set_name="Red Dragon's Tale")
+    await db.upsert_site_price_range(chat_id=1, set_number="21348", source="lego.com", price_from=0.0, price_to=1600.0)
+    sub1 = await db.upsert_site_price_range(chat_id=1, set_number="21348", source="olx.pl", price_from=0.0, price_to=1100.0)
+
+    # Chat 2: site-only subscription on lego.com 0..1600 (never added general all-sites range)
+    sub2 = await db.upsert_site_price_range(chat_id=2, set_number="21348", source="lego.com", price_from=0.0, price_to=1600.0)
+
+    sent: dict[int, list[str]] = {1: [], 2: []}
+
+    class FakeBot:
+        async def send_message(self, chat_id: int, text: str, **kwargs):
+            sent[chat_id].append(text)
+
+        async def send_photo(self, chat_id: int, caption: str, **kwargs):
+            sent[chat_id].append(caption)
+
+    async def fake_fetch_img(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(monitor_mod, "fetch_set_image_bytes", fake_fetch_img)
+    monitor = LegoMonitorService(db=db, bot=FakeBot())  # type: ignore
+
+    offers = [
+        Offer(
+            set_number="21348",
+            title="LEGO 21348 OLX",
+            source="olx.pl",
+            store_name="OLX.pl Seller",
+            url="https://www.olx.pl/d/oferta/lego-21348-IDabc.html",
+            external_id="olx-1",
+            item_price_original=1200.0,
+            currency_original="PLN",
+            item_price_pln=1200.0,
+            delivery_price_pln=0.0,
+        ),
+        Offer(
+            set_number="21348",
+            title="LEGO 21348 Vinted",
+            source="vinted.pl",
+            store_name="Vinted.pl Seller",
+            url="https://www.vinted.pl/items/12345-lego-21348",
+            external_id="vin-1",
+            item_price_original=1250.0,
+            currency_original="PLN",
+            item_price_pln=1250.0,
+            delivery_price_pln=0.0,
+        ),
+        Offer(
+            set_number="21348",
+            title="LEGO 21348 LEGO.com",
+            source="lego.com",
+            store_name="LEGO.com",
+            url="https://www.lego.com/pl-pl/product/dungeons-dragons-red-dragons-tale-21348",
+            external_id="lego-pl-21348",
+            item_price_original=1549.99,
+            currency_original="PLN",
+            item_price_pln=1549.99,
+            delivery_price_pln=0.0,
+        ),
+    ]
+    stats = PriceStats(set_number="21348")
+
+    await monitor._evaluate_and_notify_subscriber(sub1, offers, stats)
+    await monitor._evaluate_and_notify_subscriber(sub2, offers, stats)
+
+    # Chat 1 gets Vinted (1250) and LEGO.com (1549.99), but NOT OLX (1200 > 1100 override)
+    assert len(sent[1]) == 1
+    assert "1250.00 PLN" in sent[1][0]
+    assert "1549.99 PLN" in sent[1][0]
+    assert "OLX" not in sent[1][0]
+
+    # Chat 2 gets ONLY LEGO.com (1549.99), with per-site range in caption
+    assert len(sent[2]) == 1
+    assert "1549.99 PLN" in sent[2][0]
+    assert "0 PLN – 1600 PLN (LEGO.com)" in sent[2][0]
+    assert "Vinted" not in sent[2][0]
+    assert "OLX" not in sent[2][0]
+
+
+def test_keyboards_per_site_buttons() -> None:
+    from bot.keyboards import (
+        set_actions_keyboard,
+        set_site_ranges_keyboard,
+        site_scope_picker_keyboard,
+    )
+    from bot.models import MONITORED_SITES, SitePriceRange, Subscription
+
+    kb_actions = set_actions_keyboard("21348")
+    callbacks_actions = [btn.callback_data for row in kb_actions.inline_keyboard for btn in row]
+    assert "set:sites:21348" in callbacks_actions
+    assert "set:edit:21348" in callbacks_actions
+
+    kb_picker = site_scope_picker_keyboard("wiz:scope:", include_all_sites=True)
+    callbacks_picker = [btn.callback_data for row in kb_picker.inline_keyboard for btn in row]
+    assert callbacks_picker[0] == "wiz:scope:all"
+    for src in MONITORED_SITES:
+        assert f"wiz:scope:{src}" in callbacks_picker
+
+    sub = Subscription(
+        id=1,
+        chat_id=1,
+        set_number="21348",
+        price_from=1000.0,
+        price_to=1500.0,
+        has_general_range=True,
+        site_ranges={
+            "allegrolokalnie.pl": SitePriceRange(source="allegrolokalnie.pl", price_from=0.0, price_to=1400.0),
+        },
+    )
+    kb_sites = set_site_ranges_keyboard(sub)
+    callbacks_sites = [btn.callback_data or "" for row in kb_sites.inline_keyboard for btn in row]
+    assert "set:siteedit:21348:allegrolokalnie.pl" in callbacks_sites
+    assert "set:sitedel:21348:allegrolokalnie.pl" in callbacks_sites
+    assert "set:cleargen:21348" in callbacks_sites
+    assert all(len(cb.encode("utf-8")) <= 64 for cb in callbacks_sites)
