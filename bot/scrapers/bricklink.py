@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from bot.config import settings
 from bot.models import Offer
-from bot.scrapers.base import BaseScraper, detect_currency, parse_price_number
+from bot.scrapers.base import BaseScraper, detect_currency
 from bot.services.currency import currency_converter
 from bot.services.http_client import http_client
 
@@ -43,6 +43,83 @@ EU_COUNTRIES: set[str] = {
     "sweden", "se",
 }
 
+# Official BrickLink EU country table from BLGlobalConstantsJS:
+# country_code -> (local idCurrencyStore, standard VAT rate %)
+BRICKLINK_EU_VAT_RATES: dict[str, tuple[int, float]] = {
+    "AT": (2, 20.0), "BE": (2, 21.0), "BG": (172, 20.0), "HR": (40, 25.0),
+    "CY": (2, 19.0), "CZ": (43, 21.0), "DK": (45, 25.0), "EE": (2, 24.0),
+    "FI": (2, 25.5), "FR": (2, 20.0), "DE": (2, 19.0), "GR": (2, 24.0),
+    "HU": (66, 27.0), "IE": (2, 23.0), "IT": (2, 22.0), "LV": (2, 21.0),
+    "LT": (2, 21.0), "LU": (2, 17.0), "MT": (2, 18.0), "MC": (2, 20.0),
+    "NL": (2, 21.0), "PL": (114, 23.0), "PT": (2, 23.0), "RO": (116, 21.0),
+    "SK": (2, 23.0), "SI": (2, 22.0), "ES": (2, 21.0), "SE": (135, 25.0),
+}
+
+
+def _parse_bricklink_price(raw: str) -> Optional[float]:
+    """
+    Parse BrickLink `mInvSalePrice` / `mDisplaySalePrice` values (e.g. 'EUR 276.8595',
+    'CZK 8,263.6364', 'PLN 1,490.41'), preserving 3-4 decimal digits without
+    misinterpreting `.859` or `.8595` as thousands separators.
+    """
+    cleaned = re.sub(r"[^0-9.]", "", (raw or "").replace(",", ""))
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def restore_bricklink_eu_vat_if_stripped(
+    inv_price_str: str,
+    display_price_str: str,
+    seller_country_code: str,
+    id_currency_store: int,
+    sale_pct: int = 0,
+    known_vat_seller: bool = False,
+) -> tuple[float, bool]:
+    """
+    Restore EU VAT on `mInvSalePrice` when BrickLink detects a non-EU visitor IP
+    (such as US GitHub Actions runners or Cloudflare Worker egress IPs) and divides
+    VAT-registered EU sellers' prices by `(1 + vat_pct / 100)` rounded to 4 decimals.
+    Returns `(price_in_store_currency, was_vat_restored)`.
+    """
+    inv_val = _parse_bricklink_price(inv_price_str)
+    if inv_val is None:
+        return 0.0, False
+
+    disp_clean = (display_price_str or "").strip()
+    if "us $" not in disp_clean.lower() and not disp_clean.upper().startswith("USD"):
+        return inv_val, False
+
+    cc = (seller_country_code or "").strip().upper()
+    vat_entry = BRICKLINK_EU_VAT_RATES.get(cc)
+    if not vat_entry:
+        return inv_val, False
+
+    local_curr_id, vat_pct = vat_entry
+    if vat_pct <= 0 or int(id_currency_store or 0) != local_curr_id:
+        return inv_val, False
+
+    mult = 1.0 + (vat_pct / 100.0)
+    if known_vat_seller:
+        return round(inv_val * mult, 2), True
+
+    num_str = re.sub(r"[^0-9.]", "", (inv_price_str or "").replace(",", ""))
+    dec_part = num_str.split(".")[-1] if "." in num_str else ""
+    if len(dec_part) >= 3:
+        cand = inv_val * mult
+        matched = abs(cand - round(cand, 2)) <= 0.00015
+        if not matched and 0 < sale_pct < 100:
+            before_sale = cand / (1.0 - (sale_pct / 100.0))
+            matched = abs(before_sale - round(before_sale, 2)) <= 0.0005
+        if matched:
+            return round(cand, 2), True
+
+    return inv_val, False
+
 
 class BricklinkScraper(BaseScraper):
     """
@@ -57,6 +134,10 @@ class BricklinkScraper(BaseScraper):
     """
 
     source_name = "bricklink.com"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._vat_detected_sellers: set[str] = set()
 
     async def fetch_offers(
         self,
@@ -114,6 +195,7 @@ class BricklinkScraper(BaseScraper):
         offers: list[Offer] = []
 
         logged_sample_price = False
+        vat_restored_count = 0
         if item_id:
             max_pages = 5
             for page in range(1, max_pages + 1):
@@ -160,11 +242,9 @@ class BricklinkScraper(BaseScraper):
                         continue
 
                     desc = str(row.get("strDesc", "")).strip()
-                    raw_price_str = str(
-                        row.get("mInvSalePrice")
-                        or row.get("mDisplaySalePrice")
-                        or ""
-                    )
+                    inv_price_raw = str(row.get("mInvSalePrice") or "").strip()
+                    display_price_raw = str(row.get("mDisplaySalePrice") or "").strip()
+                    raw_price_str = inv_price_raw or display_price_raw
                     if page == 1 and not logged_sample_price and raw_price_str:
                         logger.info(
                             "BrickLink %s sample lot %s: mInvSalePrice=%r, mDisplaySalePrice=%r, cf_worker_active=%s",
@@ -175,7 +255,27 @@ class BricklinkScraper(BaseScraper):
                             bool(settings.cf_worker_proxy_url),
                         )
                         logged_sample_price = True
-                    orig_price = parse_price_number(raw_price_str)
+
+                    store_username = str(
+                        row.get("strSellerUsername") or ""
+                    ).strip()
+                    if inv_price_raw:
+                        restored_price, was_restored = restore_bricklink_eu_vat_if_stripped(
+                            inv_price_str=inv_price_raw,
+                            display_price_str=display_price_raw,
+                            seller_country_code=seller_country_code,
+                            id_currency_store=int(row.get("idCurrencyStore") or 0),
+                            sale_pct=int(row.get("nSalePct") or 0),
+                            known_vat_seller=(store_username.lower() in self._vat_detected_sellers),
+                        )
+                        if was_restored:
+                            if store_username:
+                                self._vat_detected_sellers.add(store_username.lower())
+                            vat_restored_count += 1
+                        orig_price = restored_price if restored_price > 0 else None
+                    else:
+                        orig_price = _parse_bricklink_price(raw_price_str)
+
                     if not orig_price:
                         continue
                     curr = detect_currency(raw_price_str, default="PLN")
@@ -193,9 +293,6 @@ class BricklinkScraper(BaseScraper):
                         or "Store"
                     ).strip()
                     lot_id = str(row.get("idInv") or f"bl-{page}-{idx}")
-                    store_username = str(
-                        row.get("strSellerUsername") or ""
-                    ).strip()
                     buy_url = (
                         f"https://store.bricklink.com/{quote(store_username, safe='')}#/shop?o=%7B%22invID%22%3A%22{lot_id}%22%7D"
                         if store_username
@@ -229,5 +326,12 @@ class BricklinkScraper(BaseScraper):
 
                 if len(rows) < 100 or (total_count > 0 and page * 100 >= total_count):
                     break
+
+            if vat_restored_count > 0:
+                logger.info(
+                    "BrickLink %s: restored EU VAT on %d VAT-registered store lot(s) (non-EU IP response)",
+                    set_number,
+                    vat_restored_count,
+                )
 
         return offers

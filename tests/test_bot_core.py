@@ -2082,3 +2082,116 @@ async def test_http_client_prefer_cf_worker_primary_and_fallback(monkeypatch) ->
     assert len(calls) == 2
     assert calls[0][0].startswith("https://relay.example.workers.dev/?url=")
     assert calls[1][0] == "https://www.bricklink.com/ajax/test?fail=1"
+
+
+@pytest.mark.asyncio
+async def test_bricklink_eu_vat_restoration_on_non_eu_ip(monkeypatch) -> None:
+    import bot.scrapers.bricklink as bl_mod
+
+    restore = bl_mod.restore_bricklink_eu_vat_if_stripped
+
+    # VAT-registered EU lots with stripped VAT on US/non-EU IP responses
+    assert restore("EUR 276.8595", "US $299.04", "BE", 2) == (335.0, True)
+    assert restore("EUR 289.2562", "US $312.43", "BE", 2) == (350.0, True)
+    assert restore("EUR 297.5124", "US $321.34", "NL", 2) == (359.99, True)
+    assert restore("EUR 323.643", "US $349.57", "BE", 2, sale_pct=10) == (391.61, True)
+    assert restore("CZK 8,263.6364", "US $365.83", "CZ", 43) == (9999.0, True)
+
+    # Non-VAT lots (including 3-decimal non-VAT EUR 699.994) must remain unchanged
+    assert restore("EUR 315.00", "US $340.23", "NL", 2) == (315.0, False)
+    assert restore("EUR 699.994", "US $756.06", "SI", 2) == (699.994, False)
+
+    # EU / Poland IP response must never be altered
+    assert restore("EUR 335.00", "PLN 1,490.41", "BE", 2) == (335.0, False)
+
+    # End-to-end BricklinkScraper with cross-lot seller VAT cache (`stefxan` AT 358.3333 -> 344.00)
+    async def fake_bl_get_json(url: str, **kwargs):
+        if "searchproduct.ajax" in url:
+            return 200, {
+                "result": {
+                    "typeList": [
+                        {"items": [{"strItemNo": "21348-1", "idItem": 237705, "strItemName": "Red Dragon's Tale"}]}
+                    ]
+                }
+            }
+        if "catalogifs.ajax" in url:
+            return 200, {
+                "total_count": 5,
+                "list": [
+                    {
+                        "idInv": 572620349,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "US $299.04",
+                        "mInvSalePrice": "EUR 276.8595",
+                        "idCurrencyStore": 2,
+                        "nSalePct": 0,
+                        "strSellerCountryName": "Belgium",
+                        "strSellerCountryCode": "BE",
+                        "strStorename": "TheBelgianBrick (BE/NL)",
+                        "strSellerUsername": "Brickwise",
+                    },
+                    {
+                        "idInv": 547572569,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "US $312.43",
+                        "mInvSalePrice": "EUR 289.2562",
+                        "idCurrencyStore": 2,
+                        "nSalePct": 0,
+                        "strSellerCountryName": "Belgium",
+                        "strSellerCountryCode": "BE",
+                        "strStorename": "TheBelgianBrick (BE/NL)",
+                        "strSellerUsername": "Brickwise",
+                    },
+                    {
+                        "idInv": 573287465,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "US $340.23",
+                        "mInvSalePrice": "EUR 315.00",
+                        "idCurrencyStore": 2,
+                        "nSalePct": 0,
+                        "strSellerCountryName": "Netherlands",
+                        "strSellerCountryCode": "NL",
+                        "strStorename": "brick-investments",
+                        "strSellerUsername": "marv72",
+                    },
+                    {
+                        "idInv": 572381244,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "US $387.04",
+                        "mInvSalePrice": "EUR 358.3333",
+                        "idCurrencyStore": 2,
+                        "nSalePct": 0,
+                        "strSellerCountryName": "Austria",
+                        "strSellerCountryCode": "AT",
+                        "strStorename": "stefxanAT",
+                        "strSellerUsername": "stefxan",
+                    },
+                    {
+                        "idInv": 548778141,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "US $371.55",
+                        "mInvSalePrice": "EUR 344.00",
+                        "idCurrencyStore": 2,
+                        "nSalePct": 14,
+                        "strSellerCountryName": "Austria",
+                        "strSellerCountryCode": "AT",
+                        "strStorename": "stefxanAT",
+                        "strSellerUsername": "stefxan",
+                    },
+                ],
+            }
+        return 404, None
+
+    monkeypatch.setattr(bl_mod.http_client, "get_json", fake_bl_get_json)
+    offers = await bl_mod.BricklinkScraper().fetch_offers("21348")
+    by_id = {o.external_id: o for o in offers}
+    assert by_id["572620349"].item_price_original == 335.0
+    assert by_id["547572569"].item_price_original == 350.0
+    assert by_id["573287465"].item_price_original == 315.0
+    assert by_id["572381244"].item_price_original == 430.0
+    assert by_id["548778141"].item_price_original == 412.8
