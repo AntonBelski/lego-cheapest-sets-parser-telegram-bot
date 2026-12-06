@@ -86,7 +86,7 @@ SOURCE_DISPLAY_LABELS: dict[str, str] = {
     "mediaexpert.pl": "MediaExpert",
 }
 
-MONITORED_SITES: tuple[str, ...] = (
+GLOBAL_MONITORED_SITES: tuple[str, ...] = (
     "lego.com",
     "olx.pl",
     "vinted.pl",
@@ -99,6 +99,16 @@ MONITORED_SITES: tuple[str, ...] = (
     "smyk.com",
     "empik.com",
     "mediaexpert.pl",
+)
+
+OPTIONAL_PER_SITE_SOURCES: tuple[str, ...] = (
+    "bricklink.com",
+    "ebay.pl",
+)
+
+MONITORED_SITES: tuple[str, ...] = (
+    *GLOBAL_MONITORED_SITES,
+    *OPTIONAL_PER_SITE_SOURCES,
 )
 
 SOURCE_ALIASES: dict[str, str] = {

@@ -318,17 +318,6 @@ class Database:
                    );
                 """
             )
-            # Clean cached rows for temporarily disabled scrapers (bricklink.com, ebay.pl)
-            await db.execute(
-                "DELETE FROM price_observations WHERE source IN ('bricklink.com', 'ebay.pl');"
-            )
-            await db.execute(
-                "DELETE FROM daily_lowest_prices WHERE source IN ('bricklink.com', 'ebay.pl');"
-            )
-            await db.execute(
-                "DELETE FROM scraper_health WHERE source IN ('bricklink.com', 'ebay.pl');"
-            )
-
             await db.commit()
 
     # -------------------------------------------------------------------------

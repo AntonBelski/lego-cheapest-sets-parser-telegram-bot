@@ -299,14 +299,17 @@ class LegoMonitorService:
             AllegroLokalnieScraper(),
             AllegroScraper(),
             CeneoScraper(),
-            # EbayScraper(),       # Temporarily disabled per user request
-            # BricklinkScraper(),  # Temporarily disabled per user request
             BrickmergeScraper(),
             KlockiAppScraper(),  # zklockow.pl
             SmykScraper(),
             EmpikScraper(),
             MediaExpertScraper(),
         ]
+        # Globally disabled sites — executed on-demand for sets that configure a per-site price rule
+        self.optional_site_scrapers: dict[str, BaseScraper] = {
+            "bricklink.com": BricklinkScraper(),
+            "ebay.pl": EbayScraper(),
+        }
 
     async def enrich_set_on_subscribe(self, set_number: str) -> Optional[SetMetadata]:
         """
@@ -479,7 +482,15 @@ class LegoMonitorService:
             )
             return rep
 
-        other_reports = await asyncio.gather(*(_run_scraper(s) for s in self.scrapers))
+        explicit_site_sources = {
+            src for sub in subs_for_set for src in sub.site_ranges.keys()
+        }
+        scrapers_to_run: list[BaseScraper] = list(self.scrapers)
+        for opt_src, opt_scraper in self.optional_site_scrapers.items():
+            if opt_src in explicit_site_sources:
+                scrapers_to_run.append(opt_scraper)
+
+        other_reports = await asyncio.gather(*(_run_scraper(s) for s in scrapers_to_run))
         for rep in other_reports:
             site_reports.append(rep)
             all_offers.extend(rep.offers)

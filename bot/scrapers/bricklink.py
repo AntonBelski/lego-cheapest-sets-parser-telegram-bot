@@ -143,8 +143,10 @@ class BricklinkScraper(BaseScraper):
                 for idx, row in enumerate(rows):
                     if not isinstance(row, dict):
                         continue
-                    code_complete = str(row.get("codeComplete", "C")).upper()
-                    if code_complete not in ("C", "S"):
+                    code_new = str(row.get("codeNew", "N")).upper()
+                    code_complete = str(row.get("codeComplete", "")).upper()
+                    # Strictly New (N) + Sealed + Complete (S) sets only
+                    if code_new != "N" or code_complete != "S":
                         continue
 
                     seller_country = str(
@@ -173,9 +175,8 @@ class BricklinkScraper(BaseScraper):
                         orig_price, curr
                     )
 
-                    # On BrickLink with cond=N&ii=0&ic=0, every row is already verified by BrickLink's
-                    # catalog as a New & Complete/Sealed set for `itemid` (even if seller comment mentions minifig condition)
-                    cond = "New (Sealed)" if code_complete == "S" else "New (Open Box, Sealed Bags)"
+                    # Strictly verified above: codeNew == 'N' and codeComplete == 'S' (New + Sealed + Complete)
+                    cond = "New (Sealed)"
 
                     store_name = str(
                         row.get("strStorename")

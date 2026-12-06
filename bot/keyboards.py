@@ -4,7 +4,12 @@ from typing import Optional, Sequence
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.models import MONITORED_SITES, Subscription, format_source_label
+from bot.models import (
+    MONITORED_SITES,
+    OPTIONAL_PER_SITE_SOURCES,
+    Subscription,
+    format_source_label,
+)
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -81,9 +86,12 @@ def site_scope_picker_keyboard(
         )
     pair: list[InlineKeyboardButton] = []
     for src in MONITORED_SITES:
+        label = format_source_label(src)
+        if src in OPTIONAL_PER_SITE_SOURCES:
+            label = f"{label} (site-only)"
         pair.append(
             InlineKeyboardButton(
-                text=format_source_label(src),
+                text=label,
                 callback_data=f"{prefix}{src}",
             )
         )
@@ -125,9 +133,12 @@ def set_site_ranges_keyboard(sub: Subscription) -> InlineKeyboardMarkup:
     for src in MONITORED_SITES:
         if src in sub.site_ranges:
             continue
+        label = format_source_label(src)
+        if src in OPTIONAL_PER_SITE_SOURCES:
+            label = f"{label} (site-only)"
         pair.append(
             InlineKeyboardButton(
-                text=f"➕ {format_source_label(src)}",
+                text=f"➕ {label}",
                 callback_data=f"set:siteedit:{sub.set_number}:{src}",
             )
         )

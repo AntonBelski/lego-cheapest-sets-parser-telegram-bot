@@ -11,6 +11,11 @@ on:
         options:
           - "false"
           - "true"
+      daemon_minutes:
+        description: "Override daemon duration in minutes (default 177)"
+        required: false
+        default: "177"
+        type: string
 
 concurrency:
   group: lego-tracker-state
@@ -60,10 +65,15 @@ jobs:
           EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
           BRICKSET_API_KEY: ${{ secrets.BRICKSET_API_KEY }}
         run: |
+          DAEMON_MINUTES="${{ inputs.daemon_minutes }}"
+          DAEMON_MINUTES="${DAEMON_MINUTES:-177}"
+          if ! [[ "$DAEMON_MINUTES" =~ ^[0-9]+$ ]]; then
+            DAEMON_MINUTES=177
+          fi
           if [ "${{ inputs.check_retirement }}" = "true" ]; then
-            python -m bot.main --daemon-minutes 177 --scan-interval-minutes 15 --sync-git-db --check-retirement
+            python -m bot.main --daemon-minutes "$DAEMON_MINUTES" --scan-interval-minutes 15 --sync-git-db --check-retirement
           else
-            python -m bot.main --daemon-minutes 177 --scan-interval-minutes 15 --sync-git-db
+            python -m bot.main --daemon-minutes "$DAEMON_MINUTES" --scan-interval-minutes 15 --sync-git-db
           fi
 
       - name: Persist SQLite database & run logs to dedicated `db-state` branch

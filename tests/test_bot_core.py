@@ -1767,6 +1767,8 @@ def test_keyboards_per_site_buttons() -> None:
     kb_picker = site_scope_picker_keyboard("wiz:scope:", include_all_sites=True)
     callbacks_picker = [btn.callback_data for row in kb_picker.inline_keyboard for btn in row]
     assert callbacks_picker[0] == "wiz:scope:all"
+    assert "bricklink.com" in MONITORED_SITES
+    assert "ebay.pl" in MONITORED_SITES
     for src in MONITORED_SITES:
         assert f"wiz:scope:{src}" in callbacks_picker
 
@@ -1784,6 +1786,123 @@ def test_keyboards_per_site_buttons() -> None:
     kb_sites = set_site_ranges_keyboard(sub)
     callbacks_sites = [btn.callback_data or "" for row in kb_sites.inline_keyboard for btn in row]
     assert "set:siteedit:21348:allegrolokalnie.pl" in callbacks_sites
+    assert "set:siteedit:21348:bricklink.com" in callbacks_sites
+    assert "set:siteedit:21348:ebay.pl" in callbacks_sites
     assert "set:sitedel:21348:allegrolokalnie.pl" in callbacks_sites
     assert "set:cleargen:21348" in callbacks_sites
     assert all(len(cb.encode("utf-8")) <= 64 for cb in callbacks_sites)
+
+
+@pytest.mark.asyncio
+async def test_optional_bricklink_scraper_runs_only_when_configured_per_site_and_strictly_new_sealed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import bot.scrapers.bricklink as bl_mod
+
+    db = Database(tmp_path / "bl_optional.db")
+    await db.init()
+
+    # 1) Verify BricklinkScraper keeps ONLY codeNew='N' AND codeComplete='S' (New + Sealed + Complete)
+    async def fake_bl_get_json(url: str, **kwargs):
+        if "searchproduct.ajax" in url:
+            return 200, {
+                "result": {
+                    "typeList": [
+                        {"items": [{"strItemNo": "21348-1", "idItem": 237705, "strItemName": "Red Dragon's Tale"}]}
+                    ]
+                }
+            }
+        if "catalogifs.ajax" in url:
+            return 200, {
+                "total_count": 4,
+                "list": [
+                    {
+                        "idInv": 1001,
+                        "codeNew": "N",
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "PLN 1,450.00",
+                        "strSellerCountryName": "Poland",
+                        "strSellerCountryCode": "PL",
+                        "strStorename": "SealedPL",
+                        "strSellerUsername": "sealedpl",
+                        "strDesc": "Brand new factory sealed",
+                    },
+                    {
+                        "idInv": 1002,
+                        "codeNew": "N",
+                        "codeComplete": "C",  # Unsealed complete -> must be skipped
+                        "mDisplaySalePrice": "PLN 1,300.00",
+                        "strSellerCountryName": "Poland",
+                        "strSellerCountryCode": "PL",
+                        "strStorename": "OpenBoxPL",
+                        "strSellerUsername": "openboxpl",
+                    },
+                    {
+                        "idInv": 1003,
+                        "codeNew": "N",
+                        "codeComplete": "X",  # Incomplete -> must be skipped
+                        "mDisplaySalePrice": "PLN 1,100.00",
+                        "strSellerCountryName": "Germany",
+                        "strSellerCountryCode": "DE",
+                        "strStorename": "IncompleteDE",
+                        "strSellerUsername": "incde",
+                    },
+                    {
+                        "idInv": 1004,
+                        "codeNew": "U",  # Used -> must be skipped
+                        "codeComplete": "S",
+                        "mDisplaySalePrice": "PLN 1,000.00",
+                        "strSellerCountryName": "Poland",
+                        "strSellerCountryCode": "PL",
+                        "strStorename": "UsedPL",
+                        "strSellerUsername": "usedpl",
+                    },
+                ],
+            }
+        return 404, None
+
+    monkeypatch.setattr(bl_mod.http_client, "get_json", fake_bl_get_json)
+    bl_offers = await bl_mod.BricklinkScraper().fetch_offers("21348")
+    assert len(bl_offers) == 1
+    assert bl_offers[0].external_id == "1001"
+    assert bl_offers[0].condition == "New (Sealed)"
+
+    # 2) Verify monitor does NOT run BrickLink/eBay for global-only subscriptions,
+    #    but DOES run BrickLink when a per-site bricklink.com rule is configured.
+    monitor = LegoMonitorService(db=db, bot=None)
+    called_sources: list[str] = []
+
+    class StubScraper:
+        def __init__(self, source_name: str) -> None:
+            self.source_name = source_name
+
+        async def scrape_with_report(self, set_number: str, msrp_pln=None, full_scan=False):
+            called_sources.append(self.source_name)
+            return ScraperSiteReport(set_number=set_number, source=self.source_name, success=True)
+
+    async def fake_pk_meta(set_number: str):
+        return None, [], []
+
+    async def fake_ret_info(set_number: str):
+        return None
+
+    import bot.services.monitor as monitor_mod
+    from bot.models import SetMetadata
+    monkeypatch.setattr(monitor.promoklocki, "fetch_metadata_and_history", fake_pk_meta)
+    monkeypatch.setattr(monitor_mod.retirement_service, "fetch_retirement_info", fake_ret_info)
+    monitor.scrapers = [StubScraper("olx.pl")]  # type: ignore
+    monitor.optional_site_scrapers = {
+        "bricklink.com": StubScraper("bricklink.com"),  # type: ignore
+        "ebay.pl": StubScraper("ebay.pl"),  # type: ignore
+    }
+
+    await db.upsert_subscription(chat_id=1, set_number="21348", price_from=0.0, price_to=1500.0, set_name="Dragon", msrp_pln=1549.99)
+    await db.update_set_metadata(SetMetadata(set_number="21348", name="Dragon", msrp_pln=1549.99))
+    called_sources.clear()
+    await monitor.scan_single_set_with_reports("21348", force_full_scan=False)
+    assert called_sources == ["olx.pl"]
+
+    await db.upsert_site_price_range(chat_id=1, set_number="21348", source="bricklink.com", price_from=0.0, price_to=1600.0)
+    called_sources.clear()
+    await monitor.scan_single_set_with_reports("21348", force_full_scan=False)
+    assert called_sources == ["olx.pl", "bricklink.com"]
