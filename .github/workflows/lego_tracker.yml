@@ -86,6 +86,11 @@ jobs:
             git rm -rf --cached . >/dev/null 2>&1 || true
             git add -f data/lego_tracker.db
             if [ -f data/scraper_runs.log ]; then
+              LOG_SIZE=$(stat -c%s data/scraper_runs.log 2>/dev/null || wc -c < data/scraper_runs.log)
+              if [ "$LOG_SIZE" -gt 2000000 ]; then
+                tail -c 2000000 data/scraper_runs.log | tail -n +2 > data/scraper_runs.log.tmp
+                mv data/scraper_runs.log.tmp data/scraper_runs.log
+              fi
               git add -f data/scraper_runs.log
             fi
             git commit -m "Update LEGO tracker SQLite state and run logs" || true

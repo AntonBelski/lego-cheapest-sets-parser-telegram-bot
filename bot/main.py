@@ -16,7 +16,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, Telegra
 from bot.config import settings
 from bot.db import Database
 from bot.services.http_client import http_client
-from bot.services.monitor import LegoMonitorService, WorkflowSessionStats
+from bot.services.monitor import LegoMonitorService, WorkflowSessionStats, trim_log_file_if_needed
 from bot.telegram_bot import build_dispatcher, parse_optional_bound
 
 logging.basicConfig(
@@ -190,7 +190,9 @@ async def sync_db_state_to_git() -> None:
         env.setdefault("GIT_COMMITTER_EMAIL", "github-actions[bot]@users.noreply.github.com")
 
         files = ["data/lego_tracker.db"]
-        if Path("data/scraper_runs.log").exists():
+        log_file = Path("data/scraper_runs.log")
+        if log_file.exists():
+            trim_log_file_if_needed(log_file)
             files.append("data/scraper_runs.log")
 
         subprocess.run(["git", "add", "-f", *files], env=env, check=True, capture_output=True)
@@ -205,11 +207,15 @@ async def sync_db_state_to_git() -> None:
             env=env,
             check=True,
             capture_output=True,
+            text=True,
         )
 
     try:
         await asyncio.to_thread(_push_sync)
         logger.info("Synced data/lego_tracker.db & scraper_runs.log to origin/db-state.")
+    except subprocess.CalledProcessError as exc:
+        err_out = (exc.stderr or exc.stdout or str(exc)).strip()
+        logger.warning("Live git db-state sync failed: %s", err_out)
     except Exception as exc:
         logger.warning("Live git db-state sync skipped/failed: %s", exc)
 

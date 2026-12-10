@@ -1154,21 +1154,28 @@ class Database:
                     ),
                 )
 
-            # Keep last 500 scan runs so DB stays compact
+            # Keep last 50 scan runs so DB stays compact (preserving all price_observations & alerts)
             await db.execute(
                 """
                 DELETE FROM scan_run_site_logs
-                WHERE run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 500);
+                WHERE run_id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 50);
                 """
             )
             await db.execute(
                 """
                 DELETE FROM scan_runs
-                WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 500);
+                WHERE id NOT IN (SELECT id FROM scan_runs ORDER BY id DESC LIMIT 50);
                 """
             )
             await db.commit()
-            return run_id
+
+        if self.db_path.exists() and self.db_path.stat().st_size > 15_000_000:
+            try:
+                async with aiosqlite.connect(self.db_path, isolation_level=None) as vdb:
+                    await vdb.execute("VACUUM")
+            except Exception:
+                pass
+        return run_id
 
     async def get_recent_scan_runs(self, limit: int = 3) -> list[dict]:
         async with aiosqlite.connect(self.db_path) as db:

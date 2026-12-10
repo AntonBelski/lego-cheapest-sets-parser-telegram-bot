@@ -50,6 +50,30 @@ from bot.services.retirement import match_retirement_milestone, retirement_servi
 
 logger = logging.getLogger(__name__)
 
+MAX_RUN_LOG_BYTES = 2_000_000
+
+
+def trim_log_file_if_needed(log_file: Path, max_bytes: int = MAX_RUN_LOG_BYTES) -> None:
+    """Keep `scraper_runs.log` bounded well below GitHub's 100 MB limit on a clean line boundary."""
+    if not log_file.exists():
+        return
+    try:
+        size = log_file.stat().st_size
+        if size <= max_bytes:
+            return
+        with log_file.open("rb") as f:
+            f.seek(size - max_bytes)
+            tail = f.read()
+        nl_idx = tail.find(b"\n")
+        if nl_idx != -1 and nl_idx + 1 < len(tail):
+            tail = tail[nl_idx + 1 :]
+        tmp_path = log_file.with_suffix(log_file.suffix + ".tmp")
+        with tmp_path.open("wb") as f:
+            f.write(tail)
+        tmp_path.replace(log_file)
+    except Exception as exc:
+        logger.debug("Failed trimming %s: %s", log_file, exc)
+
 
 def classify_scraper_error(error_message: Optional[str]) -> str:
     """Group scraper error messages into human-readable error categories."""
@@ -626,6 +650,7 @@ class LegoMonitorService:
                 log_file.parent.mkdir(parents=True, exist_ok=True)
                 with log_file.open("a", encoding="utf-8") as f:
                     f.write(summary_block + "\n\n")
+                trim_log_file_if_needed(log_file)
             except Exception as exc:
                 logger.debug("Failed writing midnight check to scraper_runs.log: %s", exc)
 
@@ -775,6 +800,7 @@ class LegoMonitorService:
             log_file = Path(self.db.db_path).parent / "scraper_runs.log"
             with log_file.open("a", encoding="utf-8") as f:
                 f.write(summary_text + "\n\n")
+            trim_log_file_if_needed(log_file)
         except Exception as exc:
             logger.debug("Failed writing scraper_runs.log: %s", exc)
 
@@ -967,7 +993,6 @@ class LegoMonitorService:
 
         lines = [
             f"<b>LEGO {html.escape(sub.set_number)} - {set_title}</b>",
-            f"Official LEGO Catalog Price: <b>{msrp_str}</b>",
         ]
         if best.availability_change_note:
             lines.append(f"🚨 <b>{html.escape(best.availability_change_note)}</b>")
@@ -978,30 +1003,25 @@ class LegoMonitorService:
             icon = "📉" if diff < 0 else "📈"
             vs_label = "vs previous alert" if best.was_previously_notified else "vs previous price"
             reason = html.escape(best.format_price_change_reason())
-            lines.append(
-                f"Current Price: <s>{best.previous_price_pln:.2f} PLN</s> ➔ "
-                f"<b>{best.total_price_pln:.2f} PLN</b> ({details_html})"
-            )
-            lines.append(
-                f"{icon} Price Change: <b>{sign}{diff:.2f} PLN ({sign}{pct:.1f}%)</b> "
-                f"{vs_label} ({reason})"
-            )
             store_link = (
                 f'<a href="{best_href}"><b>{html.escape(best.short_store_label)} - '
                 f"<s>{best.previous_price_pln:.2f} PLN</s> ➔ {best.total_price_pln:.2f} PLN</b></a>"
             )
-        else:
+            lines.append(f"Current Price: {store_link} ({details_html})")
             lines.append(
-                f"Current Price: <b>{best.total_price_pln:.2f} PLN</b> ({details_html})"
+                f"{icon} Price Change: <b>{sign}{diff:.2f} PLN ({sign}{pct:.1f}%)</b> "
+                f"{vs_label} ({reason})"
             )
+        else:
             store_link = (
                 f'<a href="{best_href}"><b>{html.escape(best.short_store_label)} - '
                 f"{best.total_price_pln:.2f} PLN</b></a>"
             )
+            lines.append(f"Current Price: {store_link} ({details_html})")
 
         lines.extend(
             [
-                store_link,
+                f"Official LEGO Catalog Price: <b>{msrp_str}</b>",
                 "",
                 f"Your Price Range: <b>{html.escape(sub.formatted_range_for_source(best.source))}</b>",
                 f"Retirement Status: {html.escape(ret_line)}",

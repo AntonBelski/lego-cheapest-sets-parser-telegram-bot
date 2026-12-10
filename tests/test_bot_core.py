@@ -143,11 +143,11 @@ def test_brickmerge_poland_delivery_filter() -> None:
     # Stores that ship to Poland
     assert check_brickmerge_shop_ships_to_poland("Amazon.de")[0] is True
     assert check_brickmerge_shop_ships_to_poland("amazon (FR)")[0] is True
-    assert check_brickmerge_shop_ships_to_poland("Proshop")[0] is True
     assert check_brickmerge_shop_ships_to_poland("JB Spielwaren")[0] is True
     assert check_brickmerge_shop_ships_to_poland("Lucky Bricks")[0] is True
 
     # Stores that do NOT ship to Poland
+    assert check_brickmerge_shop_ships_to_poland("Proshop")[0] is False
     assert check_brickmerge_shop_ships_to_poland("Alza")[0] is False
     assert check_brickmerge_shop_ships_to_poland("Office-Partner")[0] is False
     assert check_brickmerge_shop_ships_to_poland("KiSebA")[0] is False
@@ -655,10 +655,9 @@ async def test_second_notification_shows_price_change_olx_and_all_sites(tmp_path
     assert olx_second.price_change_pln == -13.99
 
     second_caption = LegoMonitorService.format_deal_notification_caption(sub, olx_second, [olx_second], stats)
-    assert "Current Price: <s>1113.99 PLN</s> ➔ <b>1100.00 PLN</b>" in second_caption
+    assert 'Current Price: <a href="https://www.olx.pl/d/oferta/klocki-lego-77092-CID88-ID1doz6d.html"><b>OLX - <s>1113.99 PLN</s> ➔ 1100.00 PLN</b></a>' in second_caption
     assert "📉 Price Change: <b>-13.99 PLN (-1.3%)</b> vs previous alert" in second_caption
     assert "item unchanged at 1100.00 PLN; delivery: 13.99 PLN ➔ unknown" in second_caption
-    assert "<b>OLX - <s>1113.99 PLN</s> ➔ 1100.00 PLN</b>" in second_caption
     assert second_caption.count("<s>") == second_caption.count("</s>")
     assert second_caption.count("<b>") == second_caption.count("</b>")
     assert second_caption.count("<a ") == second_caption.count("</a>")
@@ -698,7 +697,7 @@ async def test_second_notification_shows_price_change_olx_and_all_sites(tmp_path
     assert await db.should_notify_offer(sub.chat_id, olx_drop) is True
     assert olx_drop.previous_price_pln == 1100.0
     drop_caption = LegoMonitorService.format_deal_notification_caption(sub, olx_drop, [olx_drop], stats)
-    assert "Current Price: <s>1100.00 PLN</s> ➔ <b>1050.00 PLN</b>" in drop_caption
+    assert 'Current Price: <a href="https://www.olx.pl/d/oferta/klocki-lego-77092-CID88-ID1doz6d.html"><b>OLX - <s>1100.00 PLN</s> ➔ 1050.00 PLN</b></a>' in drop_caption
     assert "📉 Price Change: <b>-50.00 PLN (-4.5%)</b> vs previous alert (was 1100.00 PLN)" in drop_caption
 
     # 3. Verify identical second-notification price-change behavior across ALL monitored websites
@@ -753,7 +752,7 @@ async def test_second_notification_shows_price_change_olx_and_all_sites(tmp_path
         assert off_v2.price_change_pln == -100.0
         cap_v2 = LegoMonitorService.format_deal_notification_caption(sub, off_v2, [off_v2], stats)
         assert "📉 Price Change: <b>-100.00 PLN" in cap_v2
-        assert f"<s>{off_v2.previous_price_pln:.2f} PLN</s> ➔ <b>{off_v2.total_price_pln:.2f} PLN</b>" in cap_v2
+        assert f"<s>{off_v2.previous_price_pln:.2f} PLN</s> ➔ {off_v2.total_price_pln:.2f} PLN</b></a>" in cap_v2
         line_v2 = LegoMonitorService._format_single_offer_html_line(1, off_v2)
         assert f"<s>{off_v2.previous_price_pln:.2f}</s> ➔ {off_v2.total_price_pln:.2f} PLN" in line_v2
         assert "<b>-100.00 PLN /" in line_v2
@@ -845,7 +844,7 @@ async def test_multi_subscriber_price_change_isolation(tmp_path: Path, monkeypat
     await monitor._evaluate_and_notify_subscriber(sub_b, [new_offer], stats)
 
     # Subscriber A sees the price change from their previous alert (1150 -> 1050)
-    assert "<s>1150.00 PLN</s> ➔ <b>1050.00 PLN</b>" in sent_messages[101]
+    assert "<s>1150.00 PLN</s> ➔ 1050.00 PLN</b></a>" in sent_messages[101]
     assert "vs previous alert" in sent_messages[101]
     # Subscriber B receives a clean first-time notification without inheriting A's alert state
     assert "vs previous alert" not in sent_messages[202]
@@ -1283,14 +1282,14 @@ async def test_lego_com_price_drops_and_retired_restock_notifications(
     state_holder["html"] = _html("E_AVAILABLE", True, 1300.0, 1700.0, on_sale=True)
     await monitor.scan_lego_com_only()
     assert len(sent_messages) == 1
-    assert "<s>1700.00 PLN</s> ➔ <b>1300.00 PLN</b>" in sent_messages[-1]
+    assert "<s>1700.00 PLN</s> ➔ 1300.00 PLN</b></a>" in sent_messages[-1]
     assert "-400.00 PLN" in sent_messages[-1]
 
     # C: Drops further from 1300 -> 1200 -> NOTIFY AGAIN with 1300 -> 1200!
     state_holder["html"] = _html("E_AVAILABLE", True, 1200.0, 1700.0, on_sale=True)
     await monitor.scan_lego_com_only()
     assert len(sent_messages) == 2
-    assert "<s>1300.00 PLN</s> ➔ <b>1200.00 PLN</b>" in sent_messages[-1]
+    assert "<s>1300.00 PLN</s> ➔ 1200.00 PLN</b></a>" in sent_messages[-1]
     assert "-100.00 PLN" in sent_messages[-1]
 
     # D: Goes R_RETIRED (not buyable), then reappears at 1250 PLN (even higher than 1200!) -> MUST NOTIFY AGAIN!
@@ -2195,3 +2194,94 @@ async def test_bricklink_eu_vat_restoration_on_non_eu_ip(monkeypatch) -> None:
     assert by_id["573287465"].item_price_original == 315.0
     assert by_id["572381244"].item_price_original == 430.0
     assert by_id["548778141"].item_price_original == 412.8
+
+
+def test_deal_notification_new_caption_layout() -> None:
+    from bot.models import PriceStats
+
+    sub = Subscription(
+        id=1,
+        chat_id=196462642,
+        set_number="10335",
+        price_from=700.0,
+        price_to=1000.0,
+        set_name="The Endurance",
+        msrp_pln=1149.99,
+        retirement_date="2026-12-31",
+    )
+    offer = Offer(
+        set_number="10335",
+        title="LEGO Icons 10335 Endurance",
+        source="olx.pl",
+        store_name="OLX.pl Seller",
+        url="https://www.olx.pl/d/oferta/lego-icons-10335-endurance-40729-shackletons-lodz-ratunkowa-nowy-CID88-ID1dECsq.html",
+        external_id="olx-10335-1",
+        item_price_original=800.0,
+        currency_original="PLN",
+        item_price_pln=800.0,
+        delivery_price_pln=None,
+    )
+    caption = LegoMonitorService.format_deal_notification_caption(
+        sub, offer, [offer], PriceStats(set_number="10335")
+    )
+    lines = caption.splitlines()
+    assert lines[0] == "<b>LEGO 10335 - The Endurance</b>"
+    assert lines[1] == (
+        'Current Price: <a href="https://www.olx.pl/d/oferta/lego-icons-10335-endurance-40729-shackletons-lodz-ratunkowa-nowy-CID88-ID1dECsq.html">'
+        "<b>OLX - 800.00 PLN</b></a> (⚠️ <b>delivery price unknown</b>, -30.4% vs LEGO MSRP)"
+    )
+    assert lines[2] == "Official LEGO Catalog Price: <b>1149.99 PLN</b>"
+    assert lines[3] == ""
+    assert lines[4] == "Your Price Range: <b>700 PLN – 1000 PLN</b>"
+    assert lines[5].startswith("Retirement Status: ")
+
+
+@pytest.mark.asyncio
+async def test_brickmerge_excludes_proshop_and_stale_prices(monkeypatch) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import bot.scrapers.brickmerge as bm_mod
+
+    now_berlin = datetime.now(ZoneInfo("Europe/Berlin"))
+    fresh_ts = now_berlin.strftime("%d.%m.%Y, %H:%M")
+
+    sample_html = f"""
+    <html><head><title>LEGO 21348 Dungeons &amp; Dragons</title></head><body>
+      <div class="row collapse">
+        <a href="/go2/?m=396&amp;i=21348-1" title="Link zu Proshop - Preisangabe vom {fresh_ts} Uhr: 296,77 €">Proshop 296,77 €</a>
+        <a href="/go2/?m=396&amp;i=21348-1">&gt; Hier zu Proshop!</a>
+      </div>
+      <div class="row collapse">
+        <a href="/go2/?m=426&amp;i=21348-1" title="Link zu Lucky Bricks - Preisangabe vom 01.01.2025, 10:00 Uhr: 320,00 €">Lucky Bricks 320,00 €</a>
+        <a href="/go2/?m=426&amp;i=21348-1">&gt; Hier zu Lucky Bricks!</a>
+      </div>
+      <div class="row collapse">
+        <a href="/go2/?m=448&amp;i=21348-1" title="Link zu Collector Expert - Preisangabe vom {fresh_ts} Uhr: 429,00 €">Collector Expert 429,00 €</a>
+        <a href="/go2/?m=448&amp;i=21348-1">&gt; Hier zu Collector Expert!</a>
+      </div>
+    </body></html>
+    """
+
+    async def fake_get_text(url: str, **kwargs):
+        return 200, sample_html, {}
+
+    monkeypatch.setattr(bm_mod.http_client, "get_text", fake_get_text)
+    offers = await bm_mod.BrickmergeScraper().fetch_offers("21348", msrp_pln=1549.99)
+    assert len(offers) == 1
+    assert offers[0].store_name == "Collector Expert (via Brickmerge)"
+    assert offers[0].item_price_original == 429.0
+
+
+def test_log_trim_caps_scraper_runs_log_under_limit(tmp_path: Path) -> None:
+    from bot.services.monitor import trim_log_file_if_needed
+
+    log_file = tmp_path / "scraper_runs.log"
+    line = b"2026-12-10 08:00:00 | sample scan log entry line\n"
+    log_file.write_bytes(line * 65000)  # ~3.1 MB
+    assert log_file.stat().st_size > 2_000_000
+
+    trim_log_file_if_needed(log_file, max_bytes=2_000_000)
+    new_size = log_file.stat().st_size
+    assert 0 < new_size <= 2_000_000
+    text = log_file.read_text(encoding="utf-8")
+    assert text.splitlines()[0].startswith("2026-12-10 08:00:00 |")

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import logging
 import re
 from typing import Optional
+from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 
 from bot.models import Offer
@@ -21,7 +23,6 @@ BRICKMERGE_SHOPS_SHIPPING_TO_POLAND: dict[str, Optional[float]] = {
     "amazon (fr)": 7.99,           # Amazon.fr ships to Poland (~7.99 EUR)
     "amazon (es)": 7.99,           # Amazon.es ships to Poland (~7.99 EUR)
     "amazon (it)": 7.99,           # Amazon.it ships to Poland (~7.99 EUR)
-    "proshop": 4.65,               # Proshop ships directly to Poland (~20 PLN / ~4.65 EUR)
     "alternate": 9.99,             # Alternate ships to Poland
     "jb spielwaren": 12.99,        # JB Spielwaren ships to Poland via DHL (12.99 EUR)
     "brickmo.com": 13.95,          # BRICKMO.com ships to Poland via DHL/GLS (13.95 EUR)
@@ -81,6 +82,9 @@ BRICKMERGE_SHOPS_NO_POLAND_DELIVERY: tuple[str, ...] = (
     "toys for fun",
     "drehscheibe24.at",
     "coolshop",
+    # Proshop.de (m=396 on brickmerge.de) ships only within Germany;
+    # Polish Proshop.pl is already tracked via promoklocki.pl, zklockow.pl, and ceneo.pl.
+    "proshop",
 )
 
 
@@ -97,6 +101,45 @@ def check_brickmerge_shop_ships_to_poland(shop_name: str) -> tuple[bool, Optiona
         if allowed == norm or allowed in norm:
             return True, ship_eur
     return False, None
+
+
+def _is_brickmerge_timestamp_stale(
+    title_attr: str,
+    max_age_hours: float = 24.0,
+    now_berlin: Optional[datetime] = None,
+) -> bool:
+    """
+    Return True if Brickmerge's tooltip timestamp ('Preisangabe vom DD.MM.YYYY, HH:MM Uhr')
+    is older than `max_age_hours` in Europe/Berlin timezone (stale cached affiliate price).
+    """
+    if not title_attr:
+        return False
+    m = re.search(
+        r"Preisangabe\s+vom\s+(\d{2})\.(\d{2})\.(\d{4}),\s*(\d{2}):(\d{2})\s*Uhr",
+        title_attr,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return False
+    try:
+        berlin_tz = ZoneInfo("Europe/Berlin")
+    except Exception:
+        berlin_tz = None
+    try:
+        dt = datetime(
+            int(m.group(3)),
+            int(m.group(2)),
+            int(m.group(1)),
+            int(m.group(4)),
+            int(m.group(5)),
+            tzinfo=berlin_tz,
+        )
+    except ValueError:
+        return False
+    ref = now_berlin or datetime.now(tz=berlin_tz)
+    if ref.tzinfo is not None and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ref.tzinfo)
+    return (ref - dt) > timedelta(hours=max_age_hours)
 
 
 class BrickmergeScraper(BaseScraper):
@@ -129,9 +172,10 @@ class BrickmergeScraper(BaseScraper):
 
         offers: list[Offer] = []
 
-        for idx, row in enumerate(soup.select("div.row")):
+        rows = soup.select("div.row.collapse") or soup.select("div.row")
+        for idx, row in enumerate(rows):
             text = row.get_text(" ", strip=True)
-            if "Hier zu " not in text or "€" not in text:
+            if len(text) > 400 or "Hier zu " not in text or "€" not in text:
                 continue
 
             # Extract merchant name from "Hier zu <Merchant>!"
@@ -143,6 +187,10 @@ class BrickmergeScraper(BaseScraper):
             # Check if this Brickmerge store ships to Poland
             ships_to_pl, est_ship_eur = check_brickmerge_shop_ships_to_poland(shop_name)
             if not ships_to_pl:
+                continue
+
+            ts_link = row.select_one("a[title*='Preisangabe']")
+            if ts_link and _is_brickmerge_timestamp_stale(str(ts_link.get("title") or "")):
                 continue
 
             price_m = re.search(r"(\d[\d\s]*[,.]\d{2})\s*€", text)
